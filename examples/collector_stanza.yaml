@@ -1,0 +1,12 @@
+# Proposed stanza only. Collector owner inserts it under selector_parameters
+# and adds trig_tde_sara to the active selector list after integration testing.
+trig_tde_sara:
+  fullname: Nuclear blue rising TDE candidates — Sara Faris
+  description: Singular top-30 shortlist from merged LSST, ZTF and documented TNS
+    transient photometry; optional ATLAS top 3.
+  object_class: TDEs
+  repo: REPLACE_WITH_REAL_GITHUB_URL
+  owner: Sara Faris (u6080952)
+  sasdir: ${DUE_ROOT}/selectors/u6080952/trig_tde_sara
+  meta_regex: ^[0-9]{8}T[0-9]{6}_[0-9]{6}[+-][0-9]{4}/trig_tde_sara_[0-9]{8}T[0-9]{6}_[0-9]{6}[+-][0-9]{4}_meta\.yaml$
+  mode: singular

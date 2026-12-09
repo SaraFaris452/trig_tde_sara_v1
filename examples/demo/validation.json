@@ -1,0 +1,25 @@
+{
+  "mode": "demo",
+  "targets": 30,
+  "target_schema_issues": [],
+  "source_issues": [],
+  "publication_issues": [
+    "Synthetic demo run",
+    "Real GitHub repository URL has not been configured",
+    "IR brightness F is a prototype setting; confirm the BOSS policy"
+  ],
+  "collector_marker_written": false,
+  "metadata": "trig_tde_sara_20261209T033436_913662-0700_draft.yaml",
+  "paths": {
+    "ranked_candidates": "ranked_candidates.csv",
+    "candidate_audit": "candidate_audit.csv",
+    "combined_photometry": "combined_photometry.csv",
+    "nightly_bins": "nightly_bins.csv",
+    "colour_measurements": "colour_measurements.csv",
+    "tns_reports": "tns_reports.csv",
+    "history_status": "history_status.csv",
+    "atlas_status": "atlas_status.csv",
+    "trig_tde_sara_20261209T033436_913662-0700_targets": "trig_tde_sara_20261209T033436_913662-0700_targets.csv"
+  },
+  "events": []
+}

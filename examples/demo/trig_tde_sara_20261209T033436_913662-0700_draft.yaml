@@ -1,0 +1,95 @@
+selector_run:
+  selector: trig_tde_sara
+  repo: ''
+  tag: 0.1.0
+  time_started: '2026-12-09T03:34:36.913662-07:00'
+  time_datafile: '2026-12-09T03:34:38.801298-07:00'
+  chpc_username: u6080952
+  mode: singular
+  datafile: trig_tde_sara_20261209T033436_913662-0700_targets.csv
+  cmd: /opt/codex/runtimes/codex-primary-runtime/dependencies/python/bin/python selector.py
+    --mode demo --as-of 2026-12-09T09:00:00
+  logfile: run.log
+bandpasses:
+  lsst_g:
+    system: AB
+    mag_type: psf_difference_or_host_subtracted
+    err_metric: 1sigma
+    survey: LSST
+    band: g
+    measurement: inverse-variance daily flux bin
+  lsst_r:
+    system: AB
+    mag_type: psf_difference_or_host_subtracted
+    err_metric: 1sigma
+    survey: LSST
+    band: r
+    measurement: inverse-variance daily flux bin
+  ztf_g:
+    system: AB
+    mag_type: psf_difference_or_host_subtracted
+    err_metric: 1sigma
+    survey: ZTF
+    band: g
+    measurement: inverse-variance daily flux bin
+  ztf_r:
+    system: AB
+    mag_type: psf_difference_or_host_subtracted
+    err_metric: 1sigma
+    survey: ZTF
+    band: r
+    measurement: inverse-variance daily flux bin
+prototype:
+  execution_mode: demo
+  merit_is_probability: false
+  search_end_mjd_utc: 61383.375
+  top_n_requested: 30
+  targets_returned: 30
+  source_issues: []
+  publication_issues:
+  - Synthetic demo run
+  - Real GitHub repository URL has not been configured
+  - IR brightness F is a prototype setting; confirm the BOSS policy
+  atlas_note: New jobs apply only to pre-ATLAS top candidates; pending jobs are not
+    awaited
+  ranking:
+    top_n: 30
+    colour_weight: 0.5
+    rise_weight: 0.5
+    colour_scale_mag: 0.15
+    rise_scale_mag_per_day: 0.05
+    ea_bonus: 0.0
+    ep_bonus: 0.0
+  cuts:
+    mag_limit: 21.0
+    nuclear_radius_arcsec: 1.0
+    min_detections: 2
+    min_nights: 2
+    sherlock_classes:
+    - NT
+    - SN
+    include_agn: false
+    excluded_tns_prefixes:
+    - SN
+    - CV
+    - AGN
+    exclude_confirmed_sne: true
+    blue_limits:
+      g-r: 0.1
+      r-i: 0.1
+      u-g: 0.0
+    colour_dt_days: 1.0
+    colour_sigma: 0.0
+    rise_window_days: 14.0
+    min_rise_span_days: 2.0
+    min_rise_bins: 3
+    trend_sigma: 2.0
+    max_rise_rate: 0.4
+    max_reduced_chi2: 25.0
+    bin_days: 1.0
+    snr_min: 5.0
+    quality_min: 0.5
+    max_current_mag_age_days: 3.0
+    dec_min: -90.0
+    dec_max: 90.0
+  source_sha256: 65856df3d371590abe3118772b9ff7f8470cff3bb53bf267e1b2cc742c8ebf14
