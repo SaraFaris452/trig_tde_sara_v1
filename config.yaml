@@ -1,0 +1,95 @@
+# Prototype settings. Maximum rise = 0.4 mag/day; ATLAS top 3.
+# Full sky follows the manual notebook; use dec_min: 0 for the northern programme.
+selector:
+  name: trig_tde_sara
+  owner: Sara Faris
+  chpc_username: u6080952
+  repo: ''
+  tag: 0.1.0
+  mode: singular
+discovery:
+  lookback_days: 1.0
+  pool_days: 30.0
+  surveys:
+  - LSST
+  - ZTF
+  max_query_rows: 5000
+  page_size: 500
+  max_history_targets: 60
+  tns_mode: reported
+  tns_seeds: true
+  max_tns_seeds: 30
+  tns_staged_file: null
+  crossmatch_radius_arcsec: 0.7
+cuts:
+  mag_limit: 21.0
+  nuclear_radius_arcsec: 1.0
+  min_detections: 2
+  min_nights: 2
+  sherlock_classes:
+  - NT
+  - SN
+  include_agn: false
+  excluded_tns_prefixes:
+  - SN
+  - CV
+  - AGN
+  exclude_confirmed_sne: true
+  blue_limits:
+    g-r: 0.1
+    r-i: 0.1
+    u-g: 0.0
+  colour_dt_days: 1.0
+  colour_sigma: 0.0
+  rise_window_days: 14.0
+  min_rise_span_days: 2.0
+  min_rise_bins: 3
+  trend_sigma: 2.0
+  max_rise_rate: 0.4
+  max_reduced_chi2: 25.0
+  bin_days: 1.0
+  snr_min: 5.0
+  quality_min: 0.5
+  max_current_mag_age_days: 3.0
+  dec_min: -90.0
+  dec_max: 90.0
+ranking:
+  top_n: 30
+  colour_weight: 0.5
+  rise_weight: 0.5
+  colour_scale_mag: 0.15
+  rise_scale_mag_per_day: 0.05
+  ea_bonus: 0.0
+  ep_bonus: 0.0
+context:
+  ea_file: data/ea_spectroscopic.csv
+  ea_radius_arcsec: 2.0
+  agn_file: null
+  ep_file: data/ep_notices.jsonl
+  ep_max_dt_days: 30.0
+tns:
+  photometry: true
+  trusted_difference_instruments: []
+  band_map: {}
+atlas:
+  enabled: true
+  top_n: 3
+  lookback_days: 120.0
+  refresh_days: 7.0
+  max_pending_checks: 10
+observing:
+  cadence: dark_1x4
+  n_exposures: 4
+  dark_only: true
+  fiber_type: BOSS
+  ir_brightness: F
+  ir_policy_confirmed: false
+  valid_days: 2.0
+  search_radius: 1.0
+runtime:
+  output_root: outputs
+  cache_dir: cache
+  hourly_budget: 85
+  request_budget: 80
+  timeout_seconds: 30
+  max_runtime_seconds: 900

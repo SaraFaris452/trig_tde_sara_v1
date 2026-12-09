@@ -1,0 +1,1946 @@
+#!/usr/bin/env python3
+"""Basic SDSS TRIGGER TDE selector: a single run, one runtime Python file.
+
+Survey parsers and the bounded Lasair/ATLAS clients adapt Sara Faris's supplied
+nuclear_tde_pipeline_v5 (December 2026). No notebooks, plotting or ML is needed.
+"""
+from __future__ import annotations
+import argparse
+from collections import defaultdict
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+import fcntl
+import hashlib
+import html
+import io
+from io import StringIO
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import sqlite3
+import sys
+import time
+from types import SimpleNamespace
+from urllib.parse import urljoin, urlparse
+from zoneinfo import ZoneInfo
+import zipfile
+import numpy as np
+import pandas as pd
+import requests
+import yaml
+from astropy.coordinates import SkyCoord, search_around_sky
+from astropy import units as u
+from astropy.time import Time
+from astropy.utils import iers
+from dotenv import load_dotenv
+iers.conf.auto_download = False
+VERSION = "0.1.0"
+LOG = logging.getLogger("trig_tde_sara")
+ENDPOINTS = {"LSST": "https://api.lasair.lsst.ac.uk/api", "ZTF": "https://lasair-ztf.lsst.ac.uk/api"}
+DEFAULTS = {
+    "selector": {"name": "trig_tde_sara", "owner": "Sara Faris", "chpc_username": "u6080952",
+                 "repo": "", "tag": VERSION, "mode": "singular"},
+    "discovery": {"lookback_days": 1., "pool_days": 30., "surveys": ["LSST", "ZTF"],
+                  "max_query_rows": 5000, "page_size": 500, "max_history_targets": 60,
+                  "tns_mode": "reported", "tns_seeds": True, "max_tns_seeds": 30,
+                  "tns_staged_file": None, "crossmatch_radius_arcsec": .7},
+    "cuts": {"mag_limit": 21., "nuclear_radius_arcsec": 1., "min_detections": 2,
+             "min_nights": 2, "sherlock_classes": ["NT", "SN"], "include_agn": False,
+             "excluded_tns_prefixes": ["SN", "CV", "AGN"], "exclude_confirmed_sne": True,
+             "blue_limits": {"g-r": .1, "r-i": .1, "u-g": 0.}, "colour_dt_days": 1.,
+             "colour_sigma": 0., "rise_window_days": 14., "min_rise_span_days": 2.,
+             "min_rise_bins": 3, "trend_sigma": 2., "max_rise_rate": .4,
+             "max_reduced_chi2": 25., "bin_days": 1., "snr_min": 5., "quality_min": .5,
+             "max_current_mag_age_days": 3., "dec_min": -90., "dec_max": 90.},
+    "ranking": {"top_n": 30, "colour_weight": .5, "rise_weight": .5,
+                "colour_scale_mag": .15, "rise_scale_mag_per_day": .05,
+                "ea_bonus": 0., "ep_bonus": 0.},
+    "context": {"ea_file": "data/ea_spectroscopic.csv", "ea_radius_arcsec": 2.,
+                "agn_file": None, "ep_file": "data/ep_notices.jsonl", "ep_max_dt_days": 30.},
+    "tns": {"photometry": True, "trusted_difference_instruments": [], "band_map": {}},
+    "atlas": {"enabled": True, "top_n": 3, "lookback_days": 120., "refresh_days": 7.,
+              "max_pending_checks": 10},
+    "observing": {"cadence": "dark_1x4", "n_exposures": 4, "dark_only": True,
+                  "fiber_type": "BOSS", "ir_brightness": "F", "ir_policy_confirmed": False,
+                  "valid_days": 2., "search_radius": 1.},
+    "runtime": {"output_root": "outputs", "cache_dir": "cache", "hourly_budget": 85,
+                "request_budget": 80, "timeout_seconds": 30, "max_runtime_seconds": 900},
+}
+
+
+def read_config(path=None):
+    """Reject misspelled options instead of silently changing the science cuts."""
+    config = json.loads(json.dumps(DEFAULTS))
+    supplied = yaml.safe_load(Path(path).read_text()) if path else {}
+    if supplied is None:
+        supplied = {}
+    if not isinstance(supplied, dict) or set(supplied) - set(config):
+        raise ValueError("Unknown configuration section")
+    for section, values in supplied.items():
+        if not isinstance(values, dict) or set(values) - set(config[section]):
+            raise ValueError("Unknown option in " + section)
+        config[section].update(values)
+    if config["selector"]["mode"] != "singular":
+        raise ValueError("This prototype implements singular snapshots only")
+    if not re.fullmatch(r"[A-Za-z0-9_]+", config["selector"]["name"]):
+        raise ValueError("Selector name must contain only letters, numbers and underscores")
+    if config["discovery"]["tns_mode"] not in {"all", "reported", "unreported"}:
+        raise ValueError("tns_mode must be all, reported or unreported")
+    if not set(config["discovery"]["surveys"]) <= set(ENDPOINTS):
+        raise ValueError("Only LSST and ZTF are supported discovery brokers")
+    integer_options = {"ranking": ["top_n"], "atlas": ["top_n", "max_pending_checks"],
+        "discovery": ["max_query_rows", "page_size", "max_history_targets", "max_tns_seeds"],
+        "runtime": ["hourly_budget", "request_budget"], "cuts": ["min_detections", "min_nights", "min_rise_bins"],
+        "observing": ["n_exposures"]}
+    for section, names in integer_options.items():
+        for name in names:
+            v = config[section][name]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(section + "." + name + " must be a positive integer")
+    for section in ("cuts", "ranking", "discovery", "context", "atlas", "observing", "runtime"):
+        for name, value in config[section].items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and not np.isfinite(value):
+                raise ValueError(section + "." + name + " must be finite")
+    positive = {"cuts": ["nuclear_radius_arcsec", "colour_dt_days", "rise_window_days", "min_rise_span_days",
+                        "trend_sigma", "max_reduced_chi2", "bin_days", "snr_min", "max_current_mag_age_days"],
+                "ranking": ["colour_scale_mag", "rise_scale_mag_per_day"],
+                "discovery": ["lookback_days", "pool_days", "crossmatch_radius_arcsec"],
+                "atlas": ["lookback_days", "refresh_days"], "observing": ["valid_days", "search_radius"],
+                "runtime": ["timeout_seconds", "max_runtime_seconds"]}
+    for section, names in positive.items():
+        for name in names:
+            if config[section][name] <= 0:
+                raise ValueError(section + "." + name + " must be positive")
+    c, r = config["cuts"], config["ranking"]
+    if c["max_rise_rate"] is not None and c["max_rise_rate"] <= 0:
+        raise ValueError("max_rise_rate must be null or positive")
+    if not -90 <= c["dec_min"] <= c["dec_max"] <= 90:
+        raise ValueError("Invalid declination limits")
+    if not 0 <= c["quality_min"] <= 1 or c["colour_sigma"] < 0:
+        raise ValueError("Invalid quality or colour uncertainty threshold")
+    if not c["blue_limits"] or set(c["blue_limits"]) - {"u-g", "g-r", "r-i", "i-z", "z-y"}:
+        raise ValueError("Use supported adjacent-band colour names")
+    if any(not np.isfinite(x) for x in c["blue_limits"].values()):
+        raise ValueError("Colour limits must be finite")
+    if any(r[n] < 0 for n in ("colour_weight", "rise_weight", "ea_bonus", "ep_bonus")):
+        raise ValueError("Ranking weights and bonuses must be nonnegative")
+    if not math.isclose(r["colour_weight"] + r["rise_weight"], 1.):
+        raise ValueError("Colour and rise weights must sum to one")
+    o = config["observing"]
+    if o["fiber_type"] not in {"BOSS", "APOGEE"} or o["ir_brightness"] not in {"B", "I", "F"}:
+        raise ValueError("Invalid requested fibre or IR brightness class")
+    if not isinstance(o["dark_only"], bool):
+        raise ValueError("dark_only must be boolean")
+    return config
+
+
+def atomic_text(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    temp.write_text(value, encoding="utf-8")
+    temp.replace(path)
+
+
+def json_file(path, value):
+    atomic_text(path, json.dumps(value, indent=2, default=str, allow_nan=False))
+
+
+def resolve_path(value, root):
+    expanded = os.path.expandvars(str(value))
+    if "$" in expanded:
+        raise ValueError("An environment variable in a path is unset: " + str(value))
+    path = Path(expanded).expanduser()
+    return path if path.is_absolute() else Path(root) / path
+
+
+def safe_name(value):
+    return re.sub(r"^(?:AT|SN)\s*", "", str(value or "").strip(), flags=re.I).lower()
+
+
+def clean_photometry(data):
+    """Prefer good native measurements over copied TNS reports of an exposure."""
+    if data.empty:
+        return empty_photometry()
+    d = data.copy().reset_index(drop=True)
+    for col in PHOT_COLUMNS:
+        if col not in d:
+            d[col] = "" if col in {"reference_id", "measurement_id", "exposure_id", "origin_object_id", "origin_file"} else np.nan
+    for col in ("mjd", "flux_ujy", "fluxerr_ujy", "quality"):
+        d[col] = pd.to_numeric(d[col], errors="coerce")
+    d["quality_bad"] = d.quality_bad.map(truth)
+    d = d[np.isfinite(d.mjd)].copy()
+    d["_tns"] = d.broker.eq("TNS").astype(int)
+    d["_forced"] = (~d.is_alert.map(truth)).astype(int)
+    d = d.sort_values(["quality_bad", "_tns", "_forced", "fluxerr_ujy"], kind="stable")
+    # Shared native visit IDs eliminate LSST alert/forced copies, not real repeat visits.
+    d["_exposure"] = d.exposure_id.fillna("").astype(str)
+    d.loc[d._exposure.eq(""), "_exposure"] = d.loc[d._exposure.eq(""), "measurement_id"].fillna("").astype(str)
+    missing = d._exposure.eq("")
+    d.loc[missing, "_exposure"] = d.loc[missing].apply(lambda x: f"{x.mjd:.9f}|{x.flux_ujy:.8g}", axis=1)
+    d = d.drop_duplicates(["object_key", "survey", "band", "reference_id", "_exposure"])
+    remove = []
+    for idx, row in d[d.broker.eq("TNS")].iterrows():
+        native = d[(~d.broker.eq("TNS")) & d.object_key.eq(row.object_key) & d.survey.eq(row.survey)
+                   & d.band.eq(row.band) & d.mjd.sub(row.mjd).abs().le(60 / 86400)]
+        if len(native) and np.isfinite(row.flux_ujy):
+            close = native.flux_ujy.sub(row.flux_ujy).abs().le(np.hypot(native.fluxerr_ujy, row.fluxerr_ujy))
+            if close.any():
+                remove.append(idx)
+    return d.drop(index=remove).drop(columns=["_tns", "_forced", "_exposure"]).reset_index(drop=True)
+
+
+def nightly_bins(data, config, as_of):
+    c = config["cuts"]
+    if data.empty:
+        return pd.DataFrame()
+    d = data[data.mjd.le(as_of) & data.mjd.ge(as_of - c["rise_window_days"])
+             & data.photometry_kind.isin(["difference", "host_subtracted"])
+             & ~data.quality_bad.map(truth) & np.isfinite(data.flux_ujy)
+             & np.isfinite(data.fluxerr_ujy) & data.fluxerr_ujy.gt(0)
+             & (data.quality.isna() | data.quality.ge(c["quality_min"]))].copy()
+    if d.empty:
+        return pd.DataFrame()
+    d["fit_series"] = d[["survey", "band", "series_id", "reference_id", "origin_object_id"]].fillna("").astype(str).agg("|".join, axis=1)
+    d["night"] = np.floor(d.mjd / c["bin_days"]).astype(int)
+    rows = []
+    for (_, series, night), group in d.groupby(["object_key", "fit_series", "night"], sort=True):
+        w = 1 / group.fluxerr_ujy.to_numpy() ** 2
+        f = float(np.average(group.flux_ujy, weights=w))
+        err = float(1 / np.sqrt(w.sum()))
+        row = group.iloc[0].to_dict()
+        row.update(mjd=float(np.average(group.mjd, weights=w)), flux_ujy=f, fluxerr_ujy=err,
+                   mag=ujy_to_ab(f), magerr=(2.5 / np.log(10)) * err / f if f > 0 else np.nan,
+                   n_raw=len(group), fit_series=series, night=night, snr=f / err)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def joint_trend(bins, config, as_of):
+    """One slope, independent survey/filter/reference intercepts; no gap-only rise."""
+    c = config["cuts"]
+    missing = dict(trend="insufficient", rise_rate=np.nan, rise_rate_err=np.nan,
+                   rise_sigma=np.nan, rise_span_days=0., rise_bins=0, trend_chi2=np.nan,
+                   n_fit_series=0, rising_series=0, fading_series=0)
+    if bins.empty:
+        return missing
+    d = bins[(bins.snr >= c["snr_min"]) & np.isfinite(bins.magerr) & bins.magerr.gt(0)].copy()
+    # Every contributing fit series needs a current usable visit. A historical
+    # rise followed by a gap or a recent non-detection is not a present-day rise.
+    latest = bins.sort_values("mjd").groupby("fit_series").tail(1)
+    active = latest.loc[latest.snr.ge(c["snr_min"]) & latest.mjd.ge(as_of - c["max_current_mag_age_days"]), "fit_series"]
+    d = d[d.fit_series.isin(active)]
+    supported = [g for _, g in d.groupby("fit_series") if len(g) >= 2 and g.mjd.max() > g.mjd.min()]
+    if not supported:
+        return missing
+    d = pd.concat(supported)
+    spans = [float(g.mjd.max() - g.mjd.min()) for g in supported]
+    n, nseries, span = len(d), len(supported), max(spans)
+    info = {**missing, "rise_bins": n, "n_fit_series": nseries, "rise_span_days": span}
+    if n < c["min_rise_bins"] or span < c["min_rise_span_days"] or n - nseries - 1 < 1:
+        return info
+    numerator, denominator, pieces = 0., 0., []
+    signs = []
+    for g in supported:
+        t, m, e = g.mjd.to_numpy(), g.mag.to_numpy(), g.magerr.to_numpy()
+        w = 1 / e ** 2
+        dt, dm = t - np.average(t, weights=w), m - np.average(m, weights=w)
+        den = float(np.sum(w * dt ** 2))
+        numerator += float(np.sum(w * dt * dm))
+        denominator += den
+        pieces.append((dt, dm, w))
+        if len(g) >= c["min_rise_bins"] and t.max() - t.min() >= c["min_rise_span_days"]:
+            slope = float(np.sum(w * dt * dm) / den)
+            chi = float(np.sum(w * (dm - slope * dt) ** 2) / max(1, len(g) - 2))
+            err = np.sqrt(max(1., chi) / den)
+            signs.append(-slope / err)
+    if denominator <= 0:
+        return info
+    slope = numerator / denominator
+    chi2 = sum(float(np.sum(w * (dm - slope * dt) ** 2)) for dt, dm, w in pieces) / (n - nseries - 1)
+    err = float(np.sqrt(max(1., chi2) / denominator))
+    sigma = -slope / err
+    nrise = sum(s > c["trend_sigma"] for s in signs)
+    nfade = sum(s < -c["trend_sigma"] for s in signs)
+    state = "rising" if sigma > c["trend_sigma"] else "fading" if sigma < -c["trend_sigma"] else "flat"
+    if (nrise and nfade) or (state == "rising" and nfade) or (state == "fading" and nrise):
+        state = "conflicting"
+    if chi2 > c["max_reduced_chi2"]:
+        state = "variable"
+    return {**info, "trend": state, "rise_rate": -float(slope), "rise_rate_err": err,
+            "rise_sigma": float(sigma), "trend_chi2": float(chi2),
+            "rising_series": nrise, "fading_series": nfade}
+
+
+def measure_colours(bins, config, as_of):
+    """Latest near-time pair per survey; never equate ZTF and Rubin passbands."""
+    c = config["cuts"]
+    if bins.empty:
+        return []
+    d = bins[(bins.snr >= c["snr_min"]) & np.isfinite(bins.mag)].copy()
+    rows = []
+    for survey, group in d.groupby("survey", sort=True):
+        for pair, limit in c["blue_limits"].items():
+            left, right = pair.split("-")
+            a, b = group[group.band.eq(left)], group[group.band.eq(right)]
+            possibilities = []
+            for x in a.itertuples():
+                near = b[b.mjd.sub(x.mjd).abs().le(c["colour_dt_days"])]
+                if near.empty:
+                    continue
+                y = near.loc[near.mjd.sub(x.mjd).abs().idxmin()]
+                possibilities.append(dict(survey=survey, pair=pair, colour=float(x.mag - y.mag),
+                    error=float(np.hypot(x.magerr, y.magerr)), mjd=float((x.mjd + y.mjd) / 2),
+                    dt=float(abs(x.mjd - y.mjd)), limit=float(limit)))
+            if possibilities:
+                rows.append(max(possibilities, key=lambda x: (x["mjd"], -x["dt"])))
+    return rows
+
+
+def canonicalize(candidates, radius):
+    """Merge only unambiguous, mutually close sky positions, independently of IDs."""
+    if candidates.empty:
+        return candidates.copy(), {}
+    d = candidates.copy().drop_duplicates("object_key", keep="last").reset_index(drop=True)
+    for col in ("tns_name", "tns_type", "tns_prefix", "sherlock", "host_type"):
+        if col not in d:
+            d[col] = ""
+        d[col] = d[col].fillna("").astype(str)
+    coords = SkyCoord(d.ra.to_numpy(float) * u.deg, d.dec.to_numpy(float) * u.deg)
+    a, b, _, _ = search_around_sky(coords, coords, radius * u.arcsec)
+    parent = list(range(len(d)))
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for i, j in zip(a, b):
+        parent[root(int(j))] = root(int(i))
+    components = defaultdict(list)
+    for i in range(len(d)):
+        components[root(i)].append(i)
+    rows, mapping = [], {}
+    for indices in components.values():
+        group = d.iloc[indices]
+        names = {safe_name(n) for n in group.tns_name if n and n.lower() != "nan"}
+        native = group[~group.survey.eq("TNS")]
+        repeated_survey = native.survey.duplicated().any()
+        mutually_close = all(coords[i].separation(coords[j]).arcsec <= radius + 1e-7 for i in indices for j in indices)
+        prior_ambiguity = group.get("identity_ambiguous", pd.Series(False, index=group.index)).map(truth).any()
+        ambiguous = len(names) > 1 or repeated_survey or not mutually_close or prior_ambiguity
+        subgroups = [[i] for i in indices] if ambiguous else [indices]
+        for subset in subgroups:
+            g = d.iloc[subset]
+            # Prefer a native position to a rounded TNS coordinate.
+            preferred = g.assign(_tns=g.survey.eq("TNS")).sort_values(["_tns", "object_key"], kind="stable").iloc[0]
+            row = preferred.drop(labels=["_tns"], errors="ignore").to_dict()
+            own_names = sorted({safe_name(x) for x in g.tns_name if x})
+            row["tns_name"] = own_names[0] if len(own_names) == 1 else ""
+            key = "TNS:" + row["tns_name"] if row["tns_name"] else str(preferred.object_key)
+            if ambiguous:
+                key = str(preferred.object_key)
+            row.update(object_key=key, identity_ambiguous=bool(ambiguous),
+                native_keys=";".join(sorted(g.object_key.astype(str))),
+                surveys=";".join(sorted(set(g.survey))))
+            for col in ("tns_type", "tns_prefix", "sherlock", "host_type"):
+                row[col] = ";".join(sorted({str(x) for x in g[col] if str(x)}))
+            offsets = pd.to_numeric(g.get("sep_arcsec", pd.Series(dtype=float)), errors="coerce")
+            row["sep_arcsec"] = float(offsets.min()) if offsets.notna().any() else np.nan
+            if "last_mjd" in g:
+                row["last_mjd"] = float(pd.to_numeric(g.last_mjd, errors="coerce").max())
+            rows.append(row)
+            for original in g.object_key:
+                mapping[str(original)] = key
+    result = pd.DataFrame(rows).reset_index(drop=True)
+    # A shared external name must never join separate sky positions indirectly.
+    duplicate = result.object_key.duplicated(keep=False)
+    for i in result.index[duplicate]:
+        native_keys = result.loc[i, "native_keys"].split(";")
+        unique_key = native_keys[0]
+        result.loc[i, "object_key"] = unique_key
+        result.loc[i, "identity_ambiguous"] = True
+        for original in native_keys:
+            mapping[original] = unique_key
+    return result, mapping
+
+
+def label_tokens(value):
+    return {x.strip().upper() for x in str(value or "").split(";") if x.strip() and x.lower() != "nan"}
+
+
+def context_reasons(row, config):
+    c, d = config["cuts"], config["discovery"]
+    reasons = []
+    if truth(row.get("identity_ambiguous")):
+        reasons.append("ambiguous sky match")
+    sep = number(row.get("sep_arcsec"))
+    if not np.isfinite(sep) or not 0 <= sep < c["nuclear_radius_arcsec"]:
+        reasons.append("nuclear offset missing or outside cut")
+    classes = label_tokens(row.get("sherlock"))
+    if c["sherlock_classes"] and not classes.intersection(c["sherlock_classes"]):
+        reasons.append("Sherlock class outside allow-list")
+    prefixes, types = label_tokens(row.get("tns_prefix")), label_tokens(row.get("tns_type"))
+    agn = any(any(word in t for word in ("AGN", "QSO", "QUASAR")) for t in classes | types | label_tokens(row.get("host_type")))
+    if not c["include_agn"] and (agn or truth(row.get("agn_match"))):
+        reasons.append("known AGN context")
+    if "VS" in classes or "CV" in classes:
+        reasons.append("stellar context")
+    if prefixes.intersection(c["excluded_tns_prefixes"]):
+        reasons.append("excluded TNS prefix")
+    if c["exclude_confirmed_sne"] and any(t == "SN" or t.startswith("SN ") or t.startswith("SN-") for t in types):
+        reasons.append("spectroscopically classified SN")
+    named = bool(str(row.get("tns_name", "") or "").strip())
+    if (d["tns_mode"] == "reported" and not named) or (d["tns_mode"] == "unreported" and named):
+        reasons.append("TNS membership cut")
+    return reasons
+
+
+def nearest_catalogue(candidates, path, radius):
+    if not path or not Path(path).exists():
+        return pd.Series(False, index=candidates.index), pd.Series("not_checked", index=candidates.index)
+    cat = pd.read_csv(path)
+    if cat.empty:
+        return pd.Series(False, index=candidates.index), pd.Series("no_catalogue_entries", index=candidates.index)
+    if not {"ra", "dec"} <= set(cat):
+        raise ValueError("A positional catalogue needs ra and dec columns")
+    if candidates.empty:
+        return pd.Series(dtype=bool), pd.Series(dtype=str)
+    native = SkyCoord(cat.ra.to_numpy(float) * u.deg, cat.dec.to_numpy(float) * u.deg)
+    target = SkyCoord(candidates.ra.to_numpy(float) * u.deg, candidates.dec.to_numpy(float) * u.deg)
+    _, sep, _ = target.match_to_catalog_sky(native)
+    mask = pd.Series(sep.arcsec <= radius, index=candidates.index)
+    return mask, mask.map({True: "positional_match", False: "no_match_in_supplied_catalogue"})
+
+
+def add_context(candidates, config, root):
+    d = candidates.copy()
+    for name, option in (("ea", "ea_file"), ("agn", "agn_file")):
+        path = config["context"][option]
+        if path:
+            path = resolve_path(path, root)
+        d[name + "_match"], d[name + "_status"] = nearest_catalogue(d, path, config["context"]["ea_radius_arcsec"])
+    d["ep_match"] = False
+    d["ep_status"] = "no_notice_data"
+    path = config["context"]["ep_file"]
+    if path and resolve_path(path, root).exists() and resolve_path(path, root).stat().st_size:
+        notices, issues = load_ep_json(resolve_path(path, root))
+        if len(issues):
+            LOG.warning("EP input has %s skipped/unsupported notices", len(issues))
+        matched = match_ep(d, notices, config["context"]["ep_max_dt_days"])
+        d["ep_match"] = d.object_key.isin(matched.object_key) if len(matched) else False
+        d["ep_status"] = np.where(d.ep_match, "possible_positional_time_association", "no_match_in_supplied_notices")
+    return d
+
+
+def evaluate(candidates, photometry, config, as_of):
+    """Derive all features after the accepted survey histories have been merged."""
+    bins = nightly_bins(photometry, config, as_of)
+    c, r = config["cuts"], config["ranking"]
+    rows, colour_rows = [], []
+    for target in candidates.to_dict("records"):
+        key = target["object_key"]
+        local = bins[bins.object_key.eq(key)] if len(bins) else bins
+        trend = joint_trend(local, config, as_of)
+        colours = measure_colours(local, config, as_of)
+        for col in colours:
+            colour_rows.append({"object_key": key, **col})
+        reasons = context_reasons(target, config)
+        positive = local[local.snr.ge(c["snr_min"])] if len(local) else local
+        latest = positive.sort_values(["mjd", "survey", "band"], kind="stable").iloc[-1] if len(positive) else None
+        # A newer non-detection must not be replaced by a stale detection in its series.
+        visits = local.sort_values("mjd").groupby("fit_series").tail(1) if len(local) else local
+        current = visits[visits.snr.ge(c["snr_min"]) & visits.mjd.ge(as_of - c["max_current_mag_age_days"])] if len(visits) else visits
+        if current.empty:
+            reasons.append("no recent valid detection")
+        else:
+            latest = current.sort_values(["mjd", "survey", "band"], kind="stable").iloc[-1]
+            if not (current.mag < c["mag_limit"]).any():
+                reasons.append("magnitude limit")
+        nights = int(np.floor(positive.mjd).nunique()) if len(positive) else 0
+        detections = int(positive.n_raw.sum()) if len(positive) else 0
+        if detections < c["min_detections"] or nights < c["min_nights"]:
+            reasons.append("insufficient detections or nights")
+        if trend["trend"] != "rising":
+            reasons.append("rise not established: " + trend["trend"])
+        if c["max_rise_rate"] is not None and trend["rise_rate"] > c["max_rise_rate"]:
+            reasons.append("rise faster than configured maximum")
+        blue = any(x["colour"] + c["colour_sigma"] * x["error"] <= x["limit"] for x in colours)
+        red = any(x["colour"] + c["colour_sigma"] * x["error"] > x["limit"] for x in colours)
+        if not blue:
+            reasons.append("blue colour not established")
+        if red:
+            reasons.append("measured colour exceeds configured cut")
+        if not c["dec_min"] <= number(target.get("dec")) <= c["dec_max"]:
+            reasons.append("declination outside configured programme")
+        colour_score = float(np.mean([1 / (1 + np.exp(np.clip((x["colour"] - x["limit"]) /
+                                  np.hypot(r["colour_scale_mag"], x["error"]), -50, 50))) for x in colours])) if colours else 0.
+        rise_score = .5 + .5 * np.exp(-max(0., trend["rise_rate"]) / r["rise_scale_mag_per_day"]) if trend["trend"] == "rising" else 0.
+        merit = float(np.clip(r["colour_weight"] * colour_score + r["rise_weight"] * rise_score
+            + r["ea_bonus"] * bool(target.get("ea_match", False))
+            + r["ep_bonus"] * bool(target.get("ep_match", False)), 0, 1))
+        rows.append({**target, **trend, "selected": not reasons, "reasons": "; ".join(reasons),
+            "merit": merit, "colour_score": colour_score, "rise_score": float(rise_score),
+            "latest_mag": float(latest.mag) if latest is not None else np.nan,
+            "latest_mjd": float(latest.mjd) if latest is not None else np.nan,
+            "latest_band": str(latest.band) if latest is not None else "",
+            "latest_survey": str(latest.survey) if latest is not None else "",
+            "n_nights": nights, "n_detections": detections,
+            "colours": json.dumps(colours, sort_keys=True), "score_is_tde_probability": False})
+    columns = ["object_key", "selected", "reasons", "merit", "latest_mag", "latest_mjd", "ra", "dec", "tns_name"]
+    review = pd.DataFrame(rows) if rows else pd.DataFrame(columns=columns)
+    review["rank"] = pd.Series(pd.NA, index=review.index, dtype="Int64")
+    if review.empty:
+        review["selected"] = review["selected"].astype(bool)
+        return review, review.copy(), bins, pd.DataFrame(colour_rows)
+    selected = review[review.selected].sort_values(["merit", "latest_mag", "object_key"], ascending=[False, True, True], kind="stable")
+    review.loc[selected.index, "rank"] = np.arange(1, len(selected) + 1)
+    top = review.loc[selected.head(r["top_n"]).index].copy()
+    return review, top, bins, pd.DataFrame(colour_rows)
+
+
+PHOT_COLUMNS = [
+    "object_key", "origin_object_id", "survey", "broker", "band", "mjd", "mjd_native",
+    "native_time_scale", "flux_ujy", "fluxerr_ujy", "mag", "magerr", "limmag",
+    "is_detection", "is_alert", "quality", "quality_metric", "quality_bad",
+    "photometry_kind", "series_id", "measurement_id", "upper_limit_sigma", "origin_file",
+    "exposure_id", "reference_id", "rb", "drb", "rb_version", "drb_version", "is_limit_only", "correction_dubious"
+]
+
+def empty_photometry():
+    return pd.DataFrame(columns=PHOT_COLUMNS)
+
+def ab_to_ujy(mag):
+    return np.power(10.0, (23.9 - np.asarray(mag, dtype=float)) / 2.5)
+
+def ujy_to_ab(flux):
+    f = np.asarray(flux, dtype=float)
+    out = np.full(f.shape, np.nan)
+    valid = np.isfinite(f) & (f > 0)
+    out[valid] = 23.9 - 2.5 * np.log10(f[valid])
+    return out.item() if out.ndim == 0 else out
+
+def utc_mjd(values, scale="utc", fmt="mjd"):
+    return np.atleast_1d(Time(values, format=fmt, scale=scale).utc.mjd)
+
+def number(value, default=np.nan):
+    try:
+        return float(value) if value is not None else default
+    except (TypeError, ValueError):
+        return default
+
+def truth(value):
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if value is None or pd.isna(value):
+        return False
+    if isinstance(value,(int,float,np.number)):
+        return bool(value==1)
+    return str(value).strip().lower() in {"1", "true", "t", "yes", "+"}
+
+def text_id(value):
+    """Preserve integer identifiers; reject floats that may already have lost precision."""
+    if value is None or pd.isna(value):
+        return ""
+    if isinstance(value,(float,np.floating)):
+        if abs(value)>=2**53:
+            raise ValueError("An identifier arrived as an imprecise float; use the original string/integer")
+        return str(int(value)) if value.is_integer() else str(value)
+    return str(value)
+
+def _row(key, survey, broker, band, time_value, *, scale="utc", fmt="mjd", flux=np.nan,
+         err=np.nan, limit=np.nan, is_alert=True, quality=np.nan, quality_metric="missing",
+         bad=False, kind="difference", series=None, measurement_id="", origin_id="", origin_file="",
+         limit_sigma=5.0, exposure_id="", reference_id="", rb=np.nan, drb=np.nan,
+         rb_version="", drb_version="",correction_dubious=False):
+    if not np.isfinite(number(time_value)):
+        return None
+    native_mjd = number(time_value) - (2400000.5 if fmt == "jd" else 0.0)
+    if not np.isfinite(limit_sigma) or limit_sigma<=0:
+        raise ValueError("upper_limit_sigma must be finite and positive")
+    f, e = number(flux), number(err)
+    detected = np.isfinite(f) and np.isfinite(e) and e > 0 and f > 0 and f/e >= limit_sigma
+    positive_measurement = np.isfinite(f) and f > 0 and np.isfinite(e) and e > 0
+    mag = ujy_to_ab(f) if positive_measurement else np.nan
+    magerr = (2.5/np.log(10))*e/f if positive_measurement else np.nan
+    lim = number(limit)
+    if not np.isfinite(lim) and np.isfinite(e) and e > 0:
+        lim = ujy_to_ab(limit_sigma*e)
+    return dict(
+        object_key=str(key), origin_object_id=text_id(origin_id) or str(key).split(":", 1)[-1],
+        survey=survey.upper(), broker=broker, band=str(band), mjd=float(utc_mjd(native_mjd, scale)[0]),
+        mjd_native=native_mjd, native_time_scale=scale, flux_ujy=f, fluxerr_ujy=e, mag=mag,
+        magerr=magerr, limmag=lim, is_detection=detected, is_alert=bool(is_alert),
+        quality=number(quality), quality_metric=quality_metric, quality_bad=bool(bad),
+        photometry_kind=kind, series_id=series or f"{survey.upper()}:{band}:{kind}",
+        measurement_id=text_id(measurement_id), upper_limit_sigma=limit_sigma, origin_file=origin_file,
+        exposure_id=text_id(exposure_id),reference_id=text_id(reference_id),rb=number(rb),drb=number(drb),
+        rb_version=text_id(rb_version),drb_version=text_id(drb_version),
+        is_limit_only=not np.isfinite(f) and np.isfinite(lim),correction_dubious=bool(correction_dubious)
+    )
+
+def rows_to_photometry(rows):
+    rows = [r for r in rows if r is not None]
+    return pd.DataFrame(rows, columns=PHOT_COLUMNS) if rows else empty_photometry()
+
+def parse_lsst(payload, key, broker="Lasair"):
+    if not isinstance(payload, dict) or "diaSourcesList" not in payload:
+        raise ValueError("Unrecognised LSST light-curve schema: expected diaSourcesList. Raw response was saved; inspect it before changing this adapter.")
+    rows = []
+    for list_name, is_alert in (("diaSourcesList", True), ("diaForcedSourcesList", False), ("diaForcedSources", False)):
+        for p in payload.get(list_name, []) or []:
+            band = p.get("band")
+            if not isinstance(band,str) or band not in "ugrizy" or len(band) != 1:
+                raise ValueError(f"Unknown Rubin band: {band}")
+            flags = ["psfFlux_flag", "psfFlux_flag_edge", "psfFlux_flag_noGoodPixels", "pixelFlags_bad", "pixelFlags_saturatedCenter"]
+            rows.append(_row(key, "LSST", broker, band, p.get("midpointMjdTai"), scale="tai",
+                flux=number(p.get("psfFlux"))/1000, err=number(p.get("psfFluxErr"))/1000,
+                is_alert=is_alert, quality=p.get("reliability"), quality_metric="reliability" if p.get("reliability") is not None else "missing",
+                bad=any(truth(p.get(f)) for f in flags), measurement_id=p.get("diaSourceId", p.get("diaForcedSourceId", "")),
+                exposure_id=p.get("visit",p.get("visitId",""))))
+    return rows_to_photometry(rows)
+
+def parse_ztf(payload, key, broker="Lasair", quality_policy="prefer_drb"):
+    """Read raw difference photometry; RB/DRB versions are retained for review.
+
+    prefer_drb preserves the conservative previous default. rb or versioned_drb
+    are explicit alternatives for archives whose DRB availability is documented.
+    No zero score is silently treated as missing.
+    """
+    if quality_policy not in {"prefer_drb","rb","versioned_drb"}:
+        raise ValueError("Unknown ZTF quality policy")
+    if isinstance(payload, list):
+        points = payload
+    elif isinstance(payload, dict):
+        if "candidates" in payload:
+            points = payload["candidates"]
+        elif "detections" in payload:
+            points = list(payload.get("detections", [])) + list(payload.get("non_detections", []))
+        else:
+            raise ValueError("Unrecognised ZTF schema: expected candidates or detections")
+    else:
+        raise ValueError("Unrecognised ZTF response")
+    rows = []
+    for p in points or []:
+        band = {1:"g", 2:"r", 3:"i"}.get(int(number(p.get("fid"), -1)))
+        if band is None:
+            raise ValueError("Unknown ZTF filter ID")
+        mag, em = number(p.get("magpsf")), number(p.get("sigmapsf"))
+        valid_mag = 0 < mag < 90 and 0 < em < 5
+        # A negative subtraction must remain negative; log(abs(flux)) is not a detection.
+        raw_sign=p.get("isdiffpos")
+        sign_known=(raw_sign is not None and str(raw_sign).lower() in {"t","f","true","false","0","1","0.0","1.0","-1","-1.0","+","-"})
+        sign = 1 if truth(raw_sign) else -1
+        absolute_flux=float(ab_to_ujy(mag)) if valid_mag else np.nan
+        f = sign*absolute_flux if valid_mag and sign_known else np.nan
+        e = absolute_flux*np.log(10)/2.5*em if valid_mag else np.nan
+        drb_present=np.isfinite(number(p.get("drb")))
+        rb_present=np.isfinite(number(p.get("rb")))
+        if quality_policy=="rb":
+            metric="rb" if rb_present else "missing"
+        elif quality_policy=="versioned_drb":
+            metric="drb" if drb_present and text_id(p.get("drbversion")) else ("rb" if rb_present else "missing")
+        else:
+            metric="drb" if drb_present else ("rb" if rb_present else "missing")
+        t, fmt = (p.get("mjd"), "mjd") if p.get("mjd") is not None else (p.get("jd"), "jd")
+        reference = text_id(p.get("rfid")) or "unspecified"
+        rows.append(_row(key, "ZTF", broker, band, t, fmt=fmt, flux=f, err=e,
+            limit=p.get("diffmaglim"), is_alert=bool(valid_mag), quality=p.get(metric), quality_metric=metric,
+            # ALeRCE's dubious flag describes its corrected photometry. It is
+            # retained but must not reject the raw difference product used here.
+            bad=valid_mag and not sign_known, measurement_id=p.get("candid",p.get("measurement_id","")),
+            series=f"ZTF:{band}:difference:ref={reference}", limit_sigma=5.0,
+            exposure_id=p.get("pid",""),reference_id=p.get("rfid",""),rb=p.get("rb"),drb=p.get("drb"),
+            rb_version=p.get("rbversion",""),drb_version=p.get("drbversion",""),correction_dubious=truth(p.get("dubious",False))))
+    return rows_to_photometry(rows)
+
+def parse_atlas_text(text, key, origin_file="ATLAS API"):
+    # ATLAS headers often begin ###MJD. Keep the header and remove only its prefix.
+    lines = []
+    for line in text.splitlines():
+        clean = line.lstrip("# ")
+        if not clean or (line.lstrip().startswith("#") and not clean.startswith("MJD")):
+            continue
+        lines.append(clean)
+    df = pd.read_csv(io.StringIO("\n".join(lines)), sep=r"\s+", dtype={"F":str})
+    required = {"MJD", "uJy", "duJy", "F"}
+    if not required.issubset(df):
+        raise ValueError(f"ATLAS file needs {sorted(required)}; found {list(df)}")
+    rows = []
+    for p in df.to_dict("records"):
+        band = str(p["F"]).strip()
+        if band not in {"c", "o", "w"}:
+            raise ValueError(f"Unknown ATLAS filter {band}")
+        rows.append(_row(key, "ATLAS", "ATLAS forced", band, p["MJD"], flux=p["uJy"], err=p["duJy"],
+            is_alert=False, bad=number(p["duJy"]) <= 0 or number(p.get("chi/N", 1)) > 5,
+            measurement_id=p.get("Obs", ""), exposure_id=p.get("Obs",""),origin_file=str(origin_file), series=f"ATLAS:{band}:difference"))
+    return rows_to_photometry(rows)
+
+class AccessError(RuntimeError):
+    pass
+
+class BudgetExceeded(AccessError):
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+def lasair_error_detail(response, token, max_length=2000):
+    """Return a bounded server explanation, with this request's token removed.
+
+    Lasair returns useful SQL/validation errors in HTTP 400 JSON bodies. Keep
+    these visible without recording the request headers or a raw error page.
+    """
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = getattr(response, "text", "")
+    if isinstance(payload, dict):
+        payload = next((payload[k] for k in ("error", "exception", "detail") if k in payload), payload)
+    message = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, default=str)
+    if token:
+        message = message.replace(token, "[token redacted]")
+    message = html.unescape(re.sub(r"</?[A-Za-z][A-Za-z0-9]*(?:\s[^<>]*)?/?>", " ", message))
+    if token:
+        message = message.replace(token, "[token redacted]")
+    message = " ".join(message.split())
+    if len(message) > max_length:
+        # Lasair often puts the actual database exception AFTER a long SQL
+        # query; keep both ends so truncation does not hide that exception.
+        marker = " ... [truncated] ... "
+        first = (max_length - len(marker)) // 2
+        message = message[:first] + marker + message[-(max_length - len(marker) - first):]
+    return message or "No explanation supplied by the server"
+
+class LasairClient:
+    def __init__(self, survey, token=None, cache_dir="cache", max_calls=80, hourly_limit=90, cache_ttl_seconds=1800, timeout=45,
+                 wait_on_limit=False, progress=None):
+        self.survey = survey.upper()
+        if self.survey not in ENDPOINTS:
+            raise ValueError("survey must be LSST or ZTF")
+        self.token = token or os.getenv(f"LASAIR_{self.survey}_TOKEN")
+        if not self.token:
+            raise AccessError(f"Set LASAIR_{self.survey}_TOKEN using the hidden-input cell")
+        self.base = ENDPOINTS[self.survey]
+        self.cache = Path(cache_dir)/self.survey.lower()
+        self.cache.mkdir(parents=True, exist_ok=True)
+        self.calls = 0
+        if max_calls is not None and (not isinstance(max_calls, int) or max_calls < 1):
+            raise ValueError("max_calls must be positive or None")
+        if not isinstance(hourly_limit, int) or hourly_limit < 1:
+            raise ValueError("hourly_limit must be a positive integer")
+        self.max_calls, self.hourly_limit = max_calls, hourly_limit
+        self.wait_on_limit, self.progress = wait_on_limit, progress
+        self.cache_ttl_seconds, self.timeout = cache_ttl_seconds, timeout
+        self.session = requests.Session()
+        self.audit = []
+
+    def __repr__(self):
+        return f"LasairClient(survey={self.survey!r}, calls={self.calls})"
+
+    def _charge(self):
+        # A transaction coordinates kernels that share this cache. Failed HTTP
+        # calls count too. Other software using the same token remains outside
+        # this local ledger, so the configured limit stays conservative.
+        now=time.time()
+        if self.max_calls is not None and self.calls>=self.max_calls:
+            raise BudgetExceeded(f"{self.survey} per-run API budget reached")
+        try:
+            with sqlite3.connect(self.cache/"request_budget.sqlite3",timeout=10) as con:
+                con.execute("BEGIN IMMEDIATE")
+                con.execute("CREATE TABLE IF NOT EXISTS requests (called_at REAL NOT NULL)")
+                con.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT)")
+                blocked = con.execute("SELECT value FROM metadata WHERE key='retry_until'").fetchone()
+                if blocked and float(blocked[0]) > now:
+                    raise BudgetExceeded(f"{self.survey} waiting for Lasair's retry time", float(blocked[0])-now)
+                if not con.execute("SELECT 1 FROM metadata WHERE key='v01_imported'").fetchone():
+                    old=self.cache/"request_times.json"
+                    times=json.loads(old.read_text()) if old.exists() else []
+                    con.executemany("INSERT INTO requests VALUES(?)",[(float(t),) for t in times if now-float(t)<3600])
+                    con.execute("INSERT INTO metadata VALUES('v01_imported','yes')")
+                con.execute("DELETE FROM requests WHERE called_at < ?",(now-3600,))
+                if con.execute("SELECT COUNT(*) FROM requests").fetchone()[0]>=self.hourly_limit:
+                    # If another process used a higher allowance, wait for enough
+                    # calls to leave the window, not merely the oldest one.
+                    expires = con.execute("SELECT called_at FROM requests ORDER BY called_at DESC LIMIT 1 OFFSET ?", (self.hourly_limit-1,)).fetchone()[0]+3600
+                    raise BudgetExceeded(f"{self.survey} local hourly API budget reached", max(1, expires-now+1))
+                con.execute("INSERT INTO requests VALUES(?)",(now,))
+        except (sqlite3.Error,ValueError,OSError):
+            raise AccessError("Cannot update the request budget; inspect the cache before continuing") from None
+        self.calls+=1
+
+    def _wait(self, seconds, reason):
+        until = time.time()+max(1, seconds)
+        next_notice = 0
+        while True:
+            now = time.time()
+            if now >= until:
+                return
+            if now >= next_notice:
+                message = f"{self.survey}: {reason}; resumes in approximately {int(until-now)+1}s. Cached request results are retained."
+                (self.progress or print)(message)
+                next_notice = now+60
+            # Short sleeps keep Jupyter interruption responsive.
+            time.sleep(min(30, until-now))
+
+    def _charge_when_ready(self):
+        while True:
+            try:
+                self._charge()
+                return
+            except BudgetExceeded as exc:
+                if not self.wait_on_limit or exc.retry_after is None:
+                    raise
+                reason = str(exc).removeprefix(self.survey + " ")
+                self._wait(exc.retry_after, reason)
+
+    def _record_retry(self, seconds):
+        with sqlite3.connect(self.cache/"request_budget.sqlite3", timeout=10) as con:
+            con.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT)")
+            old = con.execute("SELECT value FROM metadata WHERE key='retry_until'").fetchone()
+            until = max(time.time()+seconds, float(old[0]) if old else 0)
+            con.execute("INSERT OR REPLACE INTO metadata VALUES('retry_until',?)", (str(until),))
+
+    def _retry_seconds(self, response):
+        value = response.headers.get("Retry-After")
+        wait = number(value)
+        if not np.isfinite(wait) and value:
+            try:
+                wait = parsedate_to_datetime(value).timestamp()-time.time()
+            except (TypeError, ValueError, OverflowError):
+                pass
+        if not np.isfinite(wait):
+            # DRF may provide the wait in its JSON detail without a header.
+            detail = lasair_error_detail(response, self.token)
+            match = re.search(r"(?:available in|retry after)\s+([0-9.]+)\s*seconds?", detail, re.I)
+            wait = float(match[1]) if match else 3600
+        return max(1.0, wait)
+
+    def request(self, method, parameters, refresh=False):
+        key = hashlib.sha256(json.dumps([self.base, method, parameters], sort_keys=True).encode()).hexdigest()
+        path = self.cache/(key+".json")
+        if path.exists() and not refresh and time.time()-path.stat().st_mtime < self.cache_ttl_seconds:
+            result = json.loads(path.read_text())
+            self.audit.append(dict(method=method, cache_key=key, cached=True, fetched_utc=result["fetched_utc"]))
+            return result["payload"]
+        attempt, throttles = 0, 0
+        while attempt < 3:
+            self._charge_when_ready()
+            try:
+                response = self.session.post(self.base+"/"+method+"/", data=parameters,
+                    headers={"Authorization": "Token "+self.token, "Accept":"application/json"}, timeout=self.timeout,allow_redirects=False)
+            except requests.RequestException:
+                attempt += 1
+                if attempt < 3:
+                    time.sleep(2**(attempt-1))
+                    continue
+                raise AccessError(f"{self.survey} network failure; no response body or credentials logged") from None
+            if 300<=response.status_code<400:
+                raise AccessError(f"{self.survey} redirected the authenticated request; review the endpoint")
+            if response.status_code == 429:
+                wait = self._retry_seconds(response)
+                self._record_retry(wait)
+                throttles += 1
+                if self.wait_on_limit and throttles <= 10:
+                    self._wait(wait, "Lasair asked us to wait")
+                    continue
+                raise BudgetExceeded(f"{self.survey} Lasair rate limited; retry after approximately {wait:g} seconds", wait)
+            if response.status_code >= 500 and attempt < 2:
+                attempt += 1
+                time.sleep(2**(attempt-1)); continue
+            if not response.ok:
+                detail = lasair_error_detail(response, self.token)
+                raise AccessError(f"{self.survey} {method}: HTTP {response.status_code}; {detail}")
+            try:
+                payload = response.json()
+            except ValueError:
+                raise AccessError(f"{self.survey} returned a non-JSON response") from None
+            if isinstance(payload, dict) and any(k in payload for k in ("error", "exception")):
+                raise AccessError(f"{self.survey} {method}: {lasair_error_detail(response, self.token)}")
+            fetched = Time.now().utc.isot+"Z"
+            temporary=path.with_suffix(f".{os.getpid()}.tmp")
+            temporary.write_text(json.dumps({"fetched_utc":fetched, "parameters":parameters, "payload":payload}, default=str));temporary.replace(path)
+            self.audit.append(dict(method=method, cache_key=key, cached=False, fetched_utc=fetched))
+            return payload
+        raise AccessError("Request did not complete")
+
+    def query_pages(self, selected, tables, conditions, page_size=500, max_rows=2500):
+        rows = []
+        offset = 0
+        truncated = False
+        while offset < max_rows:
+            size = min(page_size, max_rows-offset)
+            payload = self.request("query", dict(selected=selected, tables=tables, conditions=conditions, limit=size, offset=offset))
+            if not isinstance(payload, list):
+                raise AccessError("Unexpected Lasair query response; expected a list. No rows interpreted as candidates.")
+            if not all(isinstance(p, dict) for p in payload):
+                raise AccessError("Query returned non-record data")
+            rows.extend(payload)
+            if len(payload) < size:
+                break
+            offset += len(payload)
+        else:
+            truncated = True  # conservative: exact cap also requires a narrower window to prove completeness
+        return rows, {"rows_returned":len(rows), "possibly_truncated":truncated, "query_conditions":conditions}
+
+    def object(self, object_id, refresh=False):
+        # lite=False keeps quality flags and the LSST extended alert fields.
+        return self.request("object", {"objectId":str(object_id), "lasair_added":"True", "lite":"False"}, refresh=refresh)
+
+    def lightcurve(self, object_id, object_key=None, refresh=False):
+        key = object_key or f"{self.survey}:{object_id}"
+        payload = self.object(object_id, refresh=refresh)
+        data = (parse_lsst if self.survey == "LSST" else parse_ztf)(payload, key)
+        data["origin_object_id"] = text_id(object_id)
+        return data
+
+    def cone(self, ra, dec, radius=0.7):
+        result = self.request("cone", dict(ra=float(ra), dec=float(dec), radius=float(radius), requestType="all"))
+        # The current server returns {objects: [...], count: ..., nearest: ...};
+        # older responses and the documentation show a bare list.
+        if isinstance(result, dict) and isinstance(result.get("objects"), list):
+            hits = result["objects"]
+            if "count" in result and number(result["count"]) != len(hits):
+                raise AccessError(f"{self.survey} cone-search count disagrees with the returned matches")
+        elif isinstance(result, list):
+            hits = result
+        else:
+            raise AccessError(f"{self.survey} cone-search schema: expected a list or an objects list; no absence of coverage inferred")
+        rows = []
+        for hit in hits:
+            if not isinstance(hit, dict):
+                raise AccessError(f"{self.survey} cone-search match is not an object")
+            oid = text_id(hit.get("object", hit.get("objectId", hit.get("diaObjectId"))))
+            if not oid:
+                raise AccessError(f"{self.survey} cone-search match has no native identifier")
+            rows.append({**hit, "object": oid})
+        return rows
+
+class AtlasClient:
+    base = "https://fallingstar-data.com/forcedphot/"
+
+    def __init__(self, token=None, state_path="cache/atlas_jobs.json", timeout=45):
+        self.token = token or os.getenv("ATLAS_TOKEN")
+        if not self.token:
+            raise AccessError("ATLAS_TOKEN is required; obtain it with hidden login in notebook 00")
+        self.state_path = Path(state_path); self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.timeout = timeout
+        self.session = requests.Session()
+
+    @staticmethod
+    def obtain_token(username, password):
+        try:
+            r = requests.post(AtlasClient.base+"api-token-auth/", data={"username":username, "password":password}, timeout=45, allow_redirects=False)
+        except requests.RequestException:
+            raise AccessError("ATLAS login network failure") from None
+        if not r.ok:
+            raise AccessError(f"ATLAS login failed (HTTP {r.status_code})")
+        return r.json()["token"]
+
+    def _url(self, url):
+        absolute = urljoin(self.base, url)
+        if urlparse(absolute).scheme != "https" or urlparse(absolute).netloc != "fallingstar-data.com":
+            raise AccessError("Unexpected ATLAS host; token was not sent")
+        return absolute
+
+    def _request(self, method, url, data=None):
+        try:
+            r = self.session.request(method, self._url(url), data=data,
+                headers={"Authorization":"Token "+self.token, "Accept":"application/json"}, timeout=self.timeout, allow_redirects=False)
+        except requests.RequestException:
+            raise AccessError("ATLAS network failure; rerun the status cell later") from None
+        if r.status_code == 429:
+            raise AccessError(f"ATLAS rate limited; retry after {r.headers.get('Retry-After', 'the server interval')} seconds")
+        if not r.ok:
+            raise AccessError(f"ATLAS HTTP {r.status_code}; no automatic job resubmission")
+        return r
+
+    def submit(self, key, ra, dec, mjd_min, mjd_max):
+        # Deterministic request identity prevents duplicate jobs when a cell is rerun.
+        if not (0 <= ra < 360 and -90 <= dec <= 90 and mjd_min < mjd_max):
+            raise ValueError("Invalid coordinates or ATLAS MJD interval")
+        spec = dict(ra=float(ra), dec=float(dec), mjd_min=float(mjd_min), mjd_max=float(mjd_max))
+        request_id = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+        state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
+        if request_id in state:
+            old = state[request_id]
+            if not old.get("task_url"):
+                raise AccessError("A previous ATLAS submission has an uncertain outcome. Check your ATLAS queue and add its task URL to the state file before retrying.")
+            return {**old,"object_key":str(key)}
+        # Record before POST: an interrupted request must not silently submit again.
+        state[request_id] = dict(object_key=str(key), request=spec, task_url=None, state="submission_started")
+        self.state_path.write_text(json.dumps(state, indent=2))
+        payload = self._request("POST", "queue/", spec).json()
+        task = payload.get("url")
+        if not task:
+            raise AccessError("ATLAS returned no task URL; inspect your queue before retrying")
+        state[request_id].update(task_url=self._url(task), state="queued")
+        self.state_path.write_text(json.dumps(state, indent=2))
+        return state[request_id]
+
+    def check_once(self, task_url):
+        return self._request("GET", task_url).json()
+
+    def download_if_ready(self, task_url, output_path):
+        status = self.check_once(task_url)
+        if status.get("error_msg"):
+            raise AccessError("ATLAS job reported an error; inspect it in the ATLAS queue")
+        if not status.get("finishtimestamp") or not status.get("result_url"):
+            return None  # Notebook remains responsive. Re-run this cell later.
+        text = self._request("GET", status["result_url"]).text
+        path = Path(output_path)
+        # Keep distinct raw revisions when the service reprocesses photometry.
+        digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+        path = path.with_name(path.stem+"_"+digest+path.suffix)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():path.write_bytes(text.encode())
+        return path
+
+
+EP_COLUMNS=["event_id","trigger_mjd","ra","dec","major_deg","minor_deg","pa_deg","containment_probability","systematic_included","schema","source","notice_time"]
+
+MATCH_COLUMNS=["object_key","event_id","separation_arcsec","normalized_ellipse_radius","dt_days","within_region","within_time_window","association_status","containment_probability","systematic_included"]
+
+def normalise_ep_notice(notice, source="local JSON"):
+    if str(notice.get("instrument", "WXT")).upper() not in {"WXT","FXT"}:
+        raise ValueError("Not an EP WXT/FXT notice")
+    schema=str(notice.get("$schema", ""))
+    if schema and "einstein_probe" not in schema:
+        raise ValueError("Input schema is not an Einstein Probe schema")
+    error=notice.get("ra_dec_error")
+    if error is None:
+        raise ValueError("No ra_dec_error: sky maps and unspecified errors need separate handling")
+    values=np.atleast_1d(error).astype(float)
+    if len(values) not in {1,2,3} or not np.isfinite(values).all():
+        raise ValueError("ra_dec_error must be a radius or [axis1, axis2, PA] in degrees")
+    major=values[0];minor=values[1] if len(values)>1 else major;pa=values[2] if len(values)>2 else 0.0
+    if min(major,minor)<=0: raise ValueError("EP error axes must be positive")
+    if minor>major: major,minor,pa=minor,major,pa+90
+    ids=notice.get("id",notice.get("trigger_id"))
+    if isinstance(ids,list): ids="|".join(map(str,ids))
+    if ids is None or str(ids)=="": raise ValueError("No EP event identifier")
+    return dict(event_id=str(ids),trigger_mjd=float(Time(notice["trigger_time"],scale="utc").utc.mjd),
+        ra=float(notice["ra"]),dec=float(notice["dec"]),major_deg=float(major),minor_deg=float(minor),pa_deg=float(pa),
+        containment_probability=float(notice.get("containment_probability",0.9)),systematic_included=bool(notice.get("systematic_included",False)),
+        schema=schema,source=source,notice_time=notice.get("creation_time",notice["trigger_time"]))
+
+def load_ep_json(path):
+    path=Path(path);text=path.read_text().strip()
+    if not text: return pd.DataFrame(columns=EP_COLUMNS),pd.DataFrame()
+    if text.startswith("["):
+        notices=json.loads(text)
+    else:
+        try:
+            payload=json.loads(text);notices=[payload]
+        except json.JSONDecodeError:
+            notices=[json.loads(line) for line in text.splitlines() if line.strip()]
+    rows,issues=[],[]
+    retracted_ids=set()
+    for i,n in enumerate(notices):
+        if str(n.get("role","observation")).lower()=="test":
+            issues.append(dict(notice_index=i,status="skipped_test_notice"));continue
+        if n.get("retraction") is True:
+            ids=n.get("id",n.get("trigger_id"))
+            if isinstance(ids,list):ids="|".join(map(str,ids))
+            if ids is not None:retracted_ids.add(str(ids))
+            issues.append(dict(notice_index=i,status="retracted_event_suppressed"));continue
+        try:
+            rows.append(normalise_ep_notice(n, str(path)))
+        except (ValueError,KeyError,TypeError) as exc:
+            issues.append(dict(notice_index=i,status="unsupported_notice",detail=str(exc)))
+    result=pd.DataFrame(rows,columns=EP_COLUMNS)
+    if len(result):
+        result=result[~result.event_id.isin(retracted_ids)]
+        result=result.sort_values("notice_time").drop_duplicates("event_id",keep="last").reset_index(drop=True)
+    return result,pd.DataFrame(issues)
+
+def match_ep(candidates, notices, max_dt_days=30.0, reference_column="last_mjd"):
+    rows=[]
+    if max_dt_days<=0: raise ValueError("max_dt_days must be positive")
+    for p in candidates.to_dict("records"):
+        if not np.isfinite(float(p.get(reference_column,np.nan))): continue
+        target=SkyCoord(float(p["ra"])*u.deg,float(p["dec"])*u.deg)
+        for e in notices.to_dict("records"):
+            centre=SkyCoord(e["ra"]*u.deg,e["dec"]*u.deg)
+            sep=centre.separation(target)
+            pa=centre.position_angle(target).to_value(u.rad)-np.deg2rad(e["pa_deg"])
+            along=sep.to_value(u.deg)*np.cos(pa);across=sep.to_value(u.deg)*np.sin(pa)
+            rho=np.hypot(along/e["major_deg"],across/e["minor_deg"])
+            dt=float(p[reference_column])-e["trigger_mjd"]
+            if rho<=1 and abs(dt)<=max_dt_days:
+                rows.append(dict(object_key=p["object_key"],event_id=e["event_id"],separation_arcsec=sep.arcsec,
+                    normalized_ellipse_radius=rho,dt_days=dt,within_region=True,within_time_window=True,
+                    association_status="geometric_temporal_candidate; not_confirmed",containment_probability=e["containment_probability"],
+                    systematic_included=e["systematic_included"]))
+    return pd.DataFrame(rows,columns=MATCH_COLUMNS)
+
+
+CANDIDATE_COLUMNS = ["object_key", "object_id", "survey", "ra", "dec", "sherlock", "sep_arcsec", "z", "host_catalogue", "host_type", "n_alerts", "first_mjd", "last_mjd", "summary_mag", "tns_name", "tns_prefix", "tns_type", "tns_lookup_status", "broker_url"]
+
+def empty_candidates():
+    return pd.DataFrame(columns=CANDIDATE_COLUMNS)
+
+def build_lasair_query(survey, cfg, end_mjd_utc, extended=False):
+    """Use broker-managed joins. Do not join TNS: unnamed transients must survive."""
+    survey = survey.upper()
+    end = Time(end_mjd_utc, format="mjd", scale="utc")
+    start = Time(end_mjd_utc-cfg.lookback_days, format="mjd", scale="utc")
+    def interval(column, first, last):
+        return f"{column} >= {first:.12f} AND {column} < {last:.12f}" if cfg.end_exclusive else f"{column} BETWEEN {first:.9f} AND {last:.9f}"
+    common = ["sherlock_classifications.classification AS sherlock", "sherlock_classifications.separationArcsec AS sep_arcsec",
+        "sherlock_classifications.z AS z", "sherlock_classifications.catalogue_table_name AS host_catalogue",
+        "sherlock_classifications.catalogue_object_type AS host_type"]
+    if survey == "LSST":
+        # DEC is a reserved MariaDB keyword; quote the output alias while
+        # keeping the shared candidate-table column named "dec".
+        selected = ["objects.diaObjectId AS object_id", "objects.ra AS ra", "objects.decl AS `dec`",
+            "objects.nDiaSources AS n_alerts", "objects.firstDiaSourceMjdTai AS first_native",
+            "objects.lastDiaSourceMjdTai AS last_native", "objects.tns_name AS tns_name",
+            "objects.latest_psfFlux AS latest_flux_njy", "objects.medianR AS median_reliability"] + common
+        # Any band's latest measurement can satisfy the brightness limit, if it is recent.
+        flux_limit = 10**((31.4-cfg.mag_limit)/2.5)
+        bright = " OR ".join(f"(objects.{b}_psfFlux > {flux_limit:.8f} AND {interval('objects.'+b+'_latestMJD',start.tai.mjd,end.tai.mjd)})" for b in "ugrizy")
+        conditions = [interval("objects.lastDiaSourceMjdTai",start.tai.mjd,end.tai.mjd),
+            f"objects.nDiaSources >= {cfg.min_detections}", f"({bright})"]
+        if cfg.historical_search:
+            conditions = [f"objects.lastDiaSourceMjdTai >= {start.tai.mjd:.12f}",
+                f"(objects.firstDiaSourceMjdTai IS NULL OR objects.firstDiaSourceMjdTai < {end.tai.mjd:.12f})",
+                f"objects.nDiaSources >= {cfg.min_detections}"]
+        if cfg.selection_mode == "first_alert":
+            conditions += [interval("objects.firstDiaSourceMjdTai",start.tai.mjd,end.tai.mjd)]
+        if extended:
+            selected += [f"objects.{name} AS {name}" for name in ["BBBRiseRate","BBBTemp","absMag","BBBPeakAbsMag","latestPairColourMag","latestPairColourBands","latestPairColourTemp","penultimatePairColourTemp"]]
+            for b in "ugrizy":
+                selected += [f"objects.{b}_psfFlux AS {b}_flux_njy", f"objects.{b}_latestMJD AS {b}_mjd_tai"]
+        order = "objects.lastDiaSourceMjdTai DESC, objects.diaObjectId ASC"
+    elif survey == "ZTF":
+        selected = ["objects.objectId AS object_id", "objects.ramean AS ra", "objects.decmean AS `dec`",
+            "objects.ncand AS n_alerts", "objects.ncandgp AS n_good_alerts", "objects.jdmin AS first_native",
+            "objects.jdmax AS last_native", "objects.gmag AS g_summary_mag", "objects.rmag AS r_summary_mag"] + common
+        bright = " OR ".join(f"(objects.{b}mag < {cfg.mag_limit:.6f} AND {interval('objects.jd'+b+'max',start.utc.jd,end.utc.jd)})" for b in "gr")
+        conditions = [interval("objects.jdmax",start.utc.jd,end.utc.jd),
+            f"objects.ncand >= {cfg.min_detections}", f"({bright})"]
+        if cfg.historical_search:
+            conditions = [f"objects.jdmax >= {start.utc.jd:.12f}",
+                f"(objects.jdmin IS NULL OR objects.jdmin < {end.utc.jd:.12f})",f"objects.ncand >= {cfg.min_detections}"]
+        if cfg.selection_mode == "first_alert":
+            conditions += [interval("objects.jdmin",start.utc.jd,end.utc.jd)]
+        order = "objects.jdmax DESC, objects.objectId ASC"
+    else:
+        raise ValueError("survey must be LSST or ZTF")
+    conditions += [f"sherlock_classifications.separationArcsec < {cfg.nuclear_radius_arcsec:.8f}",
+        "sherlock_classifications.separationArcsec >= 0"]
+    if cfg.sherlock_classes is not None:
+        classes = ",".join("'"+c+"'" for c in cfg.sherlock_classes)
+        conditions.append(f"sherlock_classifications.classification IN ({classes})")
+    if cfg.exclude_sherlock_classes:
+        classes = ",".join("'"+c+"'" for c in cfg.exclude_sherlock_classes)
+        conditions.append(f"(sherlock_classifications.classification IS NULL OR sherlock_classifications.classification NOT IN ({classes}))")
+    if not cfg.include_agn:
+        conditions.append("(sherlock_classifications.classification IS NULL OR sherlock_classifications.classification <> 'AGN')")
+    return {"selected":",\n".join(selected), "tables":"objects,sherlock_classifications",
+        "conditions":"\nAND ".join(conditions)+"\nORDER BY "+order}
+
+def normalise_candidates(rows, survey):
+    if not rows:
+        return empty_candidates()
+    survey = survey.upper()
+    out = []
+    for p in rows:
+        oid = str(p["object_id"])
+        if oid.endswith(".0"):
+            raise ValueError("Object ID looks converted to float; keep identifiers as strings")
+        if survey == "LSST":
+            first, last = [float(Time(number(p.get(k)), format="mjd", scale="tai").utc.mjd) if np.isfinite(number(p.get(k))) else np.nan for k in ("first_native", "last_native")]
+            flux = number(p.get("latest_flux_njy"))
+            summary = 31.4-2.5*np.log10(flux) if flux > 0 else np.nan
+            url = f"https://lasair.lsst.ac.uk/objects/{oid}/"
+        else:
+            first, last = [number(p[k])-2400000.5 for k in ("first_native", "last_native")]
+            mags = [number(p.get("g_summary_mag")), number(p.get("r_summary_mag"))]
+            summary = min([m for m in mags if 0 < m < 90], default=np.nan)
+            url = f"https://lasair-ztf.lsst.ac.uk/objects/{oid}/"
+        out.append({**p, "object_key":f"{survey}:{oid}", "object_id":oid, "survey":survey,
+            "first_mjd":first, "last_mjd":last, "summary_mag":summary,
+            "tns_name":p.get("tns_name") or "", "tns_prefix":p.get("tns_prefix") or "", "tns_type":p.get("tns_type") or "",
+            "tns_lookup_status":p.get("tns_lookup_status") or "not_checked", "broker_url":url})
+    return pd.DataFrame(out).drop_duplicates("object_key").reset_index(drop=True)
+
+TNS_STAGED_URL="https://www.wis-tns.org/sites/default/files/tns_public_objects/tns_public_objects.csv.zip"
+
+def tns_marker(require_bot=False):
+    if require_bot:
+        needed=["TNS_BOT_ID","TNS_BOT_NAME","TNS_API_KEY"]
+        if not all(os.getenv(k) for k in needed): raise AccessError("TNS bot ID, name and API key are required for object photometry")
+        marker=dict(tns_id=int(os.environ["TNS_BOT_ID"]),type="bot",name=os.environ["TNS_BOT_NAME"])
+    else:
+        name=os.getenv("TNS_USER_NAME","").strip()
+        if not name: raise AccessError("Set TNS_USER_NAME to your full name for the public CSV download, or provide a local staged CSV")
+        marker=dict(tns_id=0,type="guest",name=name)
+    return "tns_marker"+json.dumps(marker,separators=(",",":"))
+
+def read_tns_staged(path):
+    path=Path(path)
+    if path.suffix==".zip":
+        with zipfile.ZipFile(path) as z:
+            members=[n for n in z.namelist() if n.lower().endswith(".csv")]
+            if len(members)!=1: raise ValueError("TNS ZIP must contain one CSV")
+            text=z.read(members[0]).decode("utf-8-sig")
+    else: text=path.read_text(encoding="utf-8-sig")
+    lines=text.splitlines()
+    header=next((i for i,line in enumerate(lines[:3]) if '"name"' in line and '"ra"' in line),None)
+    if header is None:
+        # Official empty deltas can contain only their date line.
+        if len(lines)<=1:
+            empty=pd.DataFrame();empty.attrs["staged_timestamp"]=lines[0].strip('"') if lines else "";return empty
+        raise ValueError("TNS staged CSV has no recognised header")
+    data=pd.read_csv(StringIO("\n".join(lines[header:])),dtype=str).fillna("")
+    required={"name","ra","declination","discoverydate","discoverymag"}
+    if not required.issubset(data): raise ValueError("TNS CSV lacks "+", ".join(sorted(required-set(data))))
+    data.attrs["staged_timestamp"] = lines[0].strip('"') if header else "not supplied"
+    return data
+
+def tns_discovery_candidates(data,start_mjd,end_mjd,max_objects=None):
+    if data.empty:return pd.DataFrame(),pd.DataFrame([dict(survey="TNS",status="ok",rows_returned=0,possibly_truncated=False)])
+    rows=[]
+    for p in data.to_dict("records"):
+        try:
+            epoch=float(Time(str(p["discoverydate"]).strip().replace(" ","T"),scale="utc").mjd)
+            ra,dec=p["ra"],p["declination"]
+            coord=SkyCoord(str(ra),str(dec),unit=(u.hourangle,u.deg)) if ":" in str(ra) else SkyCoord(float(ra)*u.deg,float(dec)*u.deg)
+            mag=float(p["discoverymag"]) if p.get("discoverymag") else np.nan
+        except (ValueError,TypeError): continue
+        if not start_mjd<=epoch<end_mjd: continue
+        name=str(p["name"]).strip();prefix=p.get("name_prefix","")
+        rows.append(dict(object_key="TNS:"+name,object_id=name,survey="TNS",tns_name=name,tns_prefix=prefix,
+            tns_type=p.get("type",""),tns_lookup_status="matched",ra=coord.ra.deg,dec=coord.dec.deg,
+            first_mjd=epoch,last_mjd=epoch,summary_mag=np.nan,n_alerts=np.nan,sep_arcsec=np.nan,sherlock="",
+            z=pd.to_numeric(p.get("redshift",""),errors="coerce"),host_catalogue="TNS redshift; host/transient origin requires review",
+            discovery_mag=mag,discovery_mjd=epoch,discovery_band=p.get("filter",p.get("discmagfilter","")),
+            discovery_survey=p.get("source_group",p.get("reporting_group","")),broker_url="https://www.wis-tns.org/object/"+name,
+            data_origin="TNS public discovery report; not a full survey light curve"))
+    result=pd.DataFrame(rows)
+    if len(result): result=result.sort_values(["discovery_mjd","object_key"],ascending=[False,True],kind="stable")
+    status=pd.DataFrame([dict(survey="TNS",status="ok",rows_returned=len(result),possibly_truncated=max_objects is not None and len(result)>max_objects)])
+    return result if max_objects is None else result.head(max_objects),status
+
+def _tns_object_data(payload,name,*,unwrapped=False):
+    """Accept TNS 2 data and legacy data.reply; never accept an API error as data."""
+    if not isinstance(payload,dict):
+        raise AccessError("TNS object response is not a JSON object")
+    code=payload.get("id_code")
+    if code is not None and str(code)!="200":
+        message=payload.get("id_message","request rejected")
+        message=message if isinstance(message,str) else "request rejected"
+        secret=os.getenv("TNS_API_KEY","").strip()
+        if secret:message=message.replace(secret,"[redacted]")
+        raise AccessError(f"TNS API {code}: {message[:250]}")
+    # TNS 2 removed the reply layer. Existing cache files already contain an
+    # unwrapped object; neither path may turn a service error into 'no data'.
+    data=payload if unwrapped else payload.get("data")
+    reply=data.get("reply",data) if isinstance(data,dict) else None
+    if not isinstance(reply,dict):
+        raise AccessError("TNS returned no object data (expected data or legacy data.reply)")
+    actual=reply.get("objname",reply.get("name"))
+    if actual is None and not ("objid" in reply and "photometry" in reply):
+        raise AccessError("TNS response has no recognised object identity; no photometry imported")
+    if actual is not None:
+        normalise=lambda value:re.sub(r"^(?:AT|SN)\s*","",str(value).strip(),flags=re.I).lower()
+        if normalise(actual)!=normalise(name):
+            raise AccessError("TNS returned a different object; no photometry imported")
+    photometry=reply.get("photometry",[])
+    if photometry is not None and not isinstance(photometry,(list,dict)):
+        raise AccessError("TNS object photometry has an unrecognised format")
+    if photometry is None:reply={**reply,"photometry":[]}
+    return reply
+
+def tns_object(name,cache_dir,refresh=False):
+    name=re.sub(r"^(AT|SN)\s*","",str(name).strip(),flags=re.I)
+    if not re.fullmatch(r"\d{4}[A-Za-z]+",name): raise ValueError("Use an exact TNS name")
+    folder=Path(cache_dir);folder.mkdir(parents=True,exist_ok=True);path=folder/(name+".json")
+    if path.exists() and not refresh and 0<=time.time()-path.stat().st_mtime<3600:
+        try:return _tns_object_data(json.loads(path.read_text()),name,unwrapped=True)
+        except (ValueError,AccessError):pass  # Refresh malformed/obsolete cache data.
+    header={"User-Agent":tns_marker(require_bot=True)}
+    try:
+        response=requests.post("https://www.wis-tns.org/api/get/object",headers=header,
+            data={"api_key":os.environ["TNS_API_KEY"],"data":json.dumps(dict(objname=name,photometry="1",spectra="0"))},
+            timeout=45,allow_redirects=False)
+    except requests.RequestException: raise AccessError("TNS object network failure") from None
+    if response.status_code==429: raise AccessError("TNS rate limited; resume later from saved results")
+    try:payload=response.json()
+    except ValueError:
+        raise AccessError(f"TNS object HTTP {response.status_code}: server did not return JSON") from None
+    # Some API failures arrive as HTTP 200 with a non-200 id_code.
+    if isinstance(payload,dict) and payload.get("id_code") is not None:
+        reply=_tns_object_data(payload,name)
+    elif not response.ok:raise AccessError(f"TNS object HTTP {response.status_code}")
+    else:reply=_tns_object_data(payload,name)
+    if not response.ok:raise AccessError(f"TNS object HTTP {response.status_code}")
+    path.write_text(json.dumps(reply,indent=2));return reply
+
+
+class Runtime:
+    def __init__(self, config, cache):
+        self.config, self.cache = config, Path(cache)
+        self.started = time.monotonic()
+        self.issues, self.events = [], []
+
+    def check_time(self):
+        if time.monotonic() - self.started > self.config["runtime"]["max_runtime_seconds"]:
+            raise BudgetExceeded("Run time budget exhausted; saved cache can be reused")
+
+    def issue(self, stage, detail):
+        text = str(detail)
+        for name, value in os.environ.items():
+            if any(k in name for k in ("TOKEN", "PASSWORD", "API_KEY", "SECRET")) and len(value) >= 6:
+                text = text.replace(value, "[redacted]")
+        text = text[:800]
+        self.issues.append({"stage": stage, "detail": text})
+        LOG.warning("%s: %s", stage, text)
+
+
+class BoundedLasair(LasairClient):
+    def __init__(self, survey, runtime):
+        r = runtime.config["runtime"]
+        super().__init__(survey, cache_dir=runtime.cache / "lasair", max_calls=r["request_budget"],
+            hourly_limit=r["hourly_budget"], cache_ttl_seconds=1800,
+            timeout=r["timeout_seconds"], wait_on_limit=False)
+        self.runtime = runtime
+
+    def request(self, method, parameters, refresh=False):
+        self.runtime.check_time()
+        return super().request(method, parameters, refresh=refresh)
+
+
+def search_namespace(config):
+    c, d = config["cuts"], config["discovery"]
+    return SimpleNamespace(lookback_days=d["lookback_days"], mag_limit=c["mag_limit"],
+        min_detections=c["min_detections"], nuclear_radius_arcsec=c["nuclear_radius_arcsec"],
+        sherlock_classes=c["sherlock_classes"], exclude_sherlock_classes=["VS", "AGN"] if not c["include_agn"] else ["VS"],
+        include_agn=c["include_agn"], end_exclusive=True, historical_search=False, selection_mode="latest_alert")
+
+
+def download_tns(runtime, root, as_of):
+    """Bridge an available full snapshot with daily deltas, then today's hours."""
+    config = runtime.config
+    staged = config["discovery"]["tns_staged_file"]
+    if staged:
+        return read_tns_staged(resolve_path(staged, root))
+    folder = runtime.cache / "tns"
+    folder.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc)
+    header = {"User-Agent": tns_marker()}
+    parts = []
+    def get_zip(url, path, expected_date=None):
+        runtime.check_time()
+        if path.exists():
+            old = read_tns_staged(path)
+            label = str(old.attrs.get("staged_timestamp", ""))
+            if expected_date and label.startswith(expected_date):
+                return old
+            if expected_date is None and datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).date() == now.date():
+                return old
+        try:
+            response = requests.get(url, headers=header, timeout=config["runtime"]["timeout_seconds"], allow_redirects=False)
+            # Some staged-file endpoints still require the documented bot POST.
+            # Credentials stay in the body and are never written to a URL/cache.
+            if response.status_code in {401, 403} and all(os.getenv(k) for k in ("TNS_BOT_ID", "TNS_BOT_NAME", "TNS_API_KEY")):
+                response = requests.post(url, headers={"User-Agent": tns_marker(require_bot=True)},
+                    data={"api_key": os.environ["TNS_API_KEY"]},
+                    timeout=config["runtime"]["timeout_seconds"], allow_redirects=False)
+        except requests.RequestException:
+            raise AccessError("TNS public snapshot network failure") from None
+        if response.status_code != 200:
+            raise AccessError("TNS snapshot HTTP " + str(response.status_code))
+        temporary = path.with_suffix(".tmp.zip")
+        temporary.write_bytes(response.content)
+        table = read_tns_staged(temporary)
+        if expected_date and not str(table.attrs.get("staged_timestamp", "")).startswith(expected_date):
+            temporary.unlink(missing_ok=True)
+            raise AccessError("TNS snapshot has an unexpected date")
+        temporary.replace(path)
+        return table
+    date = now.strftime("%Y-%m-%d")
+    base = get_zip(TNS_STAGED_URL, folder / "tns_public_objects.csv.zip")
+    parts.append(base)
+    label = str(base.attrs.get("staged_timestamp", ""))
+    try:
+        base_day = datetime.fromisoformat(label[:10]).date()
+    except ValueError:
+        raise AccessError("TNS full snapshot has no recognised date") from None
+    gap = (now.date() - base_day).days
+    if gap < 0:
+        raise AccessError("TNS full snapshot is dated in the future")
+    if gap > 14:
+        runtime.issue("TNS snapshot", "Full snapshot predates available daily deltas; coverage is incomplete")
+    # Full file can lag; daily delta YYYYMMDD bridges each missing entire day.
+    # An empty official delta still carries a valid coverage header.
+    for days_back in range(min(gap, 14), 0, -1):
+        day = now.date() - timedelta(days=days_back)
+        try:
+            url = TNS_STAGED_URL.replace("tns_public_objects.csv.zip", f"tns_public_objects_{day:%Y%m%d}.csv.zip")
+            parts.append(get_zip(url, folder / f"tns_delta_{day:%Y%m%d}.csv.zip", day.isoformat()))
+        except (AccessError, ValueError, zipfile.BadZipFile) as exc:
+            runtime.issue("TNS daily snapshot", exc)
+    for hour in range(1, now.hour + 1):
+        try:
+            url = TNS_STAGED_URL.replace("tns_public_objects.csv.zip", f"tns_public_objects_{hour:02d}.csv.zip")
+            parts.append(get_zip(url, folder / f"tns_delta_{now:%Y%m%d}_{hour:02d}.csv.zip", date))
+        except (AccessError, ValueError, zipfile.BadZipFile) as exc:
+            runtime.issue("TNS hourly snapshot", exc)
+    nonempty = [p for p in parts if not p.empty]
+    data = pd.concat(nonempty, ignore_index=True).drop_duplicates("name", keep="last") if nonempty else pd.DataFrame()
+    runtime.events.append({"stage": "tns_snapshot", "rows": len(data), "full_snapshot_label": label,
+        "coverage_end_utc": now.replace(minute=0, second=0, microsecond=0).isoformat()})
+    return data
+
+
+def staged_positions(staged):
+    if staged.empty:
+        return pd.DataFrame(columns=["ra", "dec", "tns_name", "tns_prefix", "tns_type"])
+    data = staged.copy()
+    ra, dec = pd.to_numeric(data.ra, errors="coerce"), pd.to_numeric(data.declination, errors="coerce")
+    sex = data.ra.astype(str).str.contains(":", regex=False)
+    if sex.any():
+        pos = SkyCoord(data.loc[sex, "ra"].astype(str).tolist(), data.loc[sex, "declination"].astype(str).tolist(), unit=(u.hourangle, u.deg))
+        ra.loc[sex], dec.loc[sex] = pos.ra.deg, pos.dec.deg
+    data["ra"], data["dec"] = ra, dec
+    data["tns_name"] = data.name.map(safe_name)
+    data["tns_prefix"] = data.get("name_prefix", "")
+    data["tns_type"] = data.get("type", "")
+    return data[np.isfinite(data.ra) & np.isfinite(data.dec)].copy()
+
+
+def attach_tns(candidates, catalogue, radius, runtime):
+    d = candidates.copy()
+    if d.empty or catalogue.empty:
+        return d
+    targets = SkyCoord(d.ra.to_numpy(float) * u.deg, d.dec.to_numpy(float) * u.deg)
+    cats = SkyCoord(catalogue.ra.to_numpy(float) * u.deg, catalogue.dec.to_numpy(float) * u.deg)
+    a, b, _, _ = search_around_sky(targets, cats, radius * u.arcsec)
+    matches = defaultdict(list)
+    for i, j in zip(a, b):
+        matches[int(i)].append(int(j))
+    for i, indices in matches.items():
+        if len(indices) != 1:
+            d.loc[d.index[i], "identity_ambiguous"] = True
+            continue
+        entry = catalogue.iloc[indices[0]]
+        existing = safe_name(d.iloc[i].get("tns_name", ""))
+        if existing and existing != entry.tns_name:
+            d.loc[d.index[i], "identity_ambiguous"] = True
+            runtime.issue("TNS association", "Conflicting TNS name and sky position")
+            continue
+        for col in ("tns_name", "tns_prefix", "tns_type"):
+            d.loc[d.index[i], col] = str(entry[col] or "")
+    return d
+
+
+def counterpart_query(survey, seeds, config, as_of):
+    q = build_lasair_query(survey, search_namespace(config), as_of)
+    ra_col, dec_col = ("objects.ra", "objects.decl") if survey == "LSST" else ("objects.ramean", "objects.decmean")
+    radius = config["discovery"]["crossmatch_radius_arcsec"] / 3600
+    boxes = []
+    for row in seeds.itertuples():
+        width = min(180., radius / max(1e-8, np.cos(np.deg2rad(row.dec))))
+        left, right = row.ra - width, row.ra + width
+        if left < 0:
+            ra = f"({ra_col}>={left+360:.10f} OR {ra_col}<={right:.10f})"
+        elif right >= 360:
+            ra = f"({ra_col}>={left:.10f} OR {ra_col}<={right-360:.10f})"
+        else:
+            ra = f"{ra_col} BETWEEN {left:.10f} AND {right:.10f}"
+        boxes.append(f"({ra} AND {dec_col} BETWEEN {max(-90.,row.dec-radius):.10f} AND {min(90.,row.dec+radius):.10f})")
+    q["conditions"] = "(" + " OR ".join(boxes) + ") ORDER BY " + ("objects.diaObjectId" if survey == "LSST" else "objects.objectId")
+    return q
+
+
+def parse_tns_reports(payload, key, config):
+    """Retain all reports; admit only documented AB/physical transient flux to fits."""
+    raw = payload.get("photometry", [])
+    if isinstance(raw, dict):
+        raw = list(raw.values())
+    rows, reports = [], []
+    def label(value):
+        return value.get("name", value.get("value", "")) if isinstance(value, dict) else str(value or "")
+    for p in raw or []:
+        instrument, unit, filt = [label(p.get(k)) for k in ("instrument", "flux_unit", "filters")]
+        band = config["tns"]["band_map"].get(filt, filt)
+        kind_text = label(p.get("flux_type", p.get("photometry_kind"))).lower().replace("_", " ")
+        kind = "difference" if "difference" in kind_text or instrument in config["tns"]["trusted_difference_instruments"] else "host_subtracted" if "host subtracted" in kind_text or "host-subtracted" in kind_text else "unknown"
+        survey = "ZTF" if "ztf" in instrument.lower() else "LSST" if "lsst" in instrument.lower() else "TNS_" + re.sub(r"\W+", "_", instrument)
+        flux, err = number(p.get("flux")), number(p.get("fluxerr"))
+        reason = ""
+        if unit.lower() in {"abmag", "ab mag"} and 0 < flux < 90 and err > 0:
+            f = float(ab_to_ujy(flux))
+            e = float(f * np.log(10) / 2.5 * err)
+        elif unit.lower() in {"ujy", "µjy", "njy", "mjy", "jy"} and err > 0:
+            factor = {"ujy": 1., "µjy": 1., "njy": .001, "mjy": 1000., "jy": 1e6}[unit.lower()]
+            f, e = flux * factor, err * factor
+        else:
+            f, e, reason = np.nan, np.nan, "unknown units, missing uncertainty or upper limit"
+        if kind == "unknown":
+            reason = (reason + "; " if reason else "") + "host subtraction not documented"
+        if band not in list("ugrizyco"):
+            reason = (reason + "; " if reason else "") + "filter mapping unavailable"
+        epoch = number(p.get("jd")) - 2400000.5
+        if not np.isfinite(epoch):
+            try:
+                epoch = float(Time(str(p.get("obsdate")).replace(" ", "T"), scale="utc").mjd)
+            except (ValueError, TypeError):
+                epoch = np.nan
+        reports.append(dict(object_key=key, survey=survey, instrument=instrument, band=filt,
+            unit=unit, mjd=epoch, flux=flux, fluxerr=err, photometry_kind=kind,
+            used_for_features=not reason, exclusion_reason=reason))
+        row = _row(key, survey, "TNS", band, epoch, flux=f, err=e, kind=kind,
+            series=f"{survey}:{instrument}:{band}:{kind}", origin_id=payload.get("objname", ""),
+            measurement_id=str(p.get("id", "")), bad=bool(reason))
+        if row is not None:
+            rows.append(row)
+    return rows_to_photometry(rows), reports
+
+
+def live_data(config, root, runtime, as_of):
+    clients, seeds, queries = {}, [], {}
+    discovery = config["discovery"]
+    for survey in discovery["surveys"]:
+        try:
+            clients[survey] = BoundedLasair(survey, runtime)
+            q = build_lasair_query(survey, search_namespace(config), as_of)
+            queries[survey] = q
+            rows, status = clients[survey].query_pages(**q, page_size=discovery["page_size"], max_rows=discovery["max_query_rows"])
+            seeds.append(normalise_candidates(rows, survey))
+            runtime.events.append({"stage": "discovery", "survey": survey, **status})
+            LOG.info("%s discovery returned %s candidates", survey, len(rows))
+            if status["possibly_truncated"]:
+                runtime.issue(survey + " discovery", "Query row cap reached")
+        except (AccessError, ValueError) as exc:
+            runtime.issue(survey + " discovery", exc)
+    json_file(runtime.cache / "last_queries.json", queries)
+    # Singular snapshots retain still-interesting objects between alert updates.
+    pool = runtime.cache / "candidate_pool.csv"
+    if pool.exists():
+        previous = pd.read_csv(pool, dtype={"object_key": str, "object_id": str, "tns_name": str}).fillna("")
+        keep = pd.to_numeric(previous.last_mjd, errors="coerce").ge(as_of - discovery["pool_days"])
+        seeds.insert(0, previous[keep])
+    catalogue = pd.DataFrame()
+    try:
+        staged = download_tns(runtime, root, as_of)
+        catalogue = staged_positions(staged)
+        if discovery["tns_seeds"] and len(staged):
+            dates = pd.to_datetime(staged.discoverydate, format="mixed", utc=True, errors="coerce")
+            mjd = dates.astype("int64") / 86400e9 + 40587.
+            recent = staged[mjd.ge(as_of - discovery["lookback_days"]) & mjd.lt(as_of)]
+            extra, _ = tns_discovery_candidates(recent, as_of - discovery["lookback_days"], as_of)
+            if len(extra):
+                extra = extra[~extra.tns_prefix.str.upper().isin(config["cuts"]["excluded_tns_prefixes"])]
+                if len(extra) > discovery["max_tns_seeds"]:
+                    runtime.issue("TNS discovery", "Seed cap reached; shortlist is from a bounded sample")
+                seeds.append(extra.head(discovery["max_tns_seeds"]))
+    except (AccessError, ValueError, OSError, zipfile.BadZipFile) as exc:
+        runtime.issue("TNS discovery", exc)
+    parts = [s for s in seeds if len(s)]
+    if not parts:
+        return empty_candidates(), empty_photometry(), pd.DataFrame(), pd.DataFrame()
+    original = pd.concat(parts, ignore_index=True).fillna("").drop_duplicates("object_key", keep="last")
+    for column in ("ra", "dec", "last_mjd", "summary_mag", "sep_arcsec"):
+        original[column] = pd.to_numeric(original[column], errors="coerce")
+    original = original[original.ra.ge(0) & original.ra.lt(360) & original.dec.between(-90, 90)]
+    original = attach_tns(original, catalogue, discovery["crossmatch_radius_arcsec"], runtime)
+    # Restrict expensive history lookup by simple evidence, not by broker rise scores.
+    original = original.sort_values(["summary_mag", "last_mjd", "object_key"], ascending=[True, False, True], kind="stable")
+    atomic_text(pool, original.to_csv(index=False))
+    limit = discovery["max_history_targets"]
+    pre = original.copy()
+    pre["identity_ambiguous"] = pre.get("identity_ambiguous", False)
+    # TNS seeds may need a native counterpart to obtain a nuclear offset.
+    good = pre.apply(lambda x: x.survey == "TNS" or not context_reasons(x.to_dict(), config), axis=1)
+    search_seeds = pre[good].head(limit).copy()
+    if int(good.sum()) > limit:
+        runtime.issue("history coverage", "History target cap reached; ranking covers only the processed sample")
+    all_candidates = [original]
+    for survey, client in clients.items():
+        needed = search_seeds[search_seeds.survey.ne(survey)]
+        for first in range(0, len(needed), 20):
+            group = needed.iloc[first:first + 20]
+            try:
+                q = counterpart_query(survey, group, config, as_of)
+                rows, status = client.query_pages(**q, page_size=500, max_rows=2000)
+                matches = normalise_candidates(rows, survey)
+                if status["possibly_truncated"]:
+                    runtime.issue(survey + " counterparts", "Counterpart query truncated")
+                if len(matches):
+                    sky = SkyCoord(group.ra.to_numpy(float) * u.deg, group.dec.to_numpy(float) * u.deg)
+                    native = SkyCoord(matches.ra.to_numpy(float) * u.deg, matches.dec.to_numpy(float) * u.deg)
+                    _, sep, _ = native.match_to_catalog_sky(sky)
+                    all_candidates.append(matches[sep.arcsec <= discovery["crossmatch_radius_arcsec"]])
+            except (AccessError, ValueError) as exc:
+                runtime.issue(survey + " counterparts", exc)
+                break
+    native_candidates = pd.concat(all_candidates, ignore_index=True).fillna("").drop_duplicates("object_key", keep="last")
+    native_candidates = attach_tns(native_candidates, catalogue, discovery["crossmatch_radius_arcsec"], runtime)
+    canonical, aliases = canonicalize(native_candidates, discovery["crossmatch_radius_arcsec"])
+    canonical = add_context(canonical, config, root)
+    chosen_keys = {aliases[str(k)] for k in search_seeds.object_key if str(k) in aliases}
+    histories, status, reports = [], [], []
+    for row in native_candidates.to_dict("records"):
+        canonical_key = aliases[row["object_key"]]
+        if canonical_key not in chosen_keys or row["survey"] == "TNS":
+            continue
+        if row["survey"] not in clients:
+            runtime.issue("history", "Native survey unavailable for " + row["object_key"])
+            continue
+        try:
+            payload = clients[row["survey"]].object(str(row["object_id"]))
+            actual = payload.get("diaObjectId", payload.get("objectId")) if isinstance(payload, dict) else None
+            if actual is not None and text_id(actual) != str(row["object_id"]):
+                raise AccessError("Object API returned a different native identifier")
+            data = (parse_lsst if row["survey"] == "LSST" else parse_ztf)(payload, canonical_key)
+            data["origin_object_id"] = str(row["object_id"])
+            histories.append(data)
+            status.append({"object_key": canonical_key, "native_key": row["object_key"], "status": "ok", "points": len(data)})
+        except (AccessError, ValueError, TypeError) as exc:
+            runtime.issue("history " + row["object_key"], exc)
+            status.append({"object_key": canonical_key, "native_key": row["object_key"], "status": "failed", "points": 0})
+    if config["tns"]["photometry"]:
+        for idx, row in canonical[canonical.object_key.isin(chosen_keys)].iterrows():
+            name = row.get("tns_name", "")
+            if not name:
+                continue
+            try:
+                runtime.check_time()
+                payload = tns_object(name, runtime.cache / "tns_objects")
+                pos = SkyCoord(float(payload["radeg"]) * u.deg, float(payload["decdeg"]) * u.deg)
+                target = SkyCoord(float(row.ra) * u.deg, float(row.dec) * u.deg)
+                if pos.separation(target).arcsec > discovery["crossmatch_radius_arcsec"]:
+                    raise AccessError("TNS object coordinates disagree with accepted position")
+                typ = payload.get("object_type", "")
+                canonical.loc[idx, "tns_type"] = typ.get("name", "") if isinstance(typ, dict) else str(typ)
+                canonical.loc[idx, "tns_prefix"] = str(payload.get("name_prefix", row.get("tns_prefix", "")))
+                data, raw_reports = parse_tns_reports(payload, row.object_key, config)
+                histories.append(data)
+                reports.extend(raw_reports)
+                status.append({"object_key": row.object_key, "native_key": "TNS:" + name, "status": "ok", "points": len(data)})
+            except (AccessError, ValueError, KeyError) as exc:
+                runtime.issue("TNS photometry", exc)
+                if "rate limit" in str(exc).lower() or "429" in str(exc) or "required" in str(exc):
+                    break
+    data = clean_photometry(pd.concat(histories, ignore_index=True)) if histories else empty_photometry()
+    for survey, client in clients.items():
+        runtime.events.append({"stage": "api_usage", "survey": survey, "new_http_calls": client.calls,
+                               "cache_hits": sum(x.get("cached", False) for x in client.audit)})
+    return canonical, data, pd.DataFrame(status), pd.DataFrame(reports)
+
+
+def atlas_histories(candidates, top, runtime, as_of, submit=False):
+    """Check queued jobs once; request only the pre-ATLAS top N, at most weekly."""
+    a = runtime.config["atlas"]
+    path = runtime.cache / "atlas_jobs.json"
+    state = json.loads(path.read_text()) if path.exists() else {}
+    client = AtlasClient(state_path=path, timeout=runtime.config["runtime"]["timeout_seconds"]) if os.getenv("ATLAS_TOKEN") else None
+    rows, histories = [], []
+    def same_position(job, target):
+        p = job.get("request", {})
+        try:
+            old = SkyCoord(float(p["ra"]) * u.deg, float(p["dec"]) * u.deg)
+            new = SkyCoord(float(target["ra"]) * u.deg, float(target["dec"]) * u.deg)
+            return old.separation(new).arcsec <= runtime.config["discovery"]["crossmatch_radius_arcsec"]
+        except (KeyError, ValueError, TypeError):
+            return False
+    for target in top.head(a["top_n"]).to_dict("records") if submit else []:
+        relevant = [j for j in state.values() if same_position(j, target)]
+        uncertain = [j for j in relevant if not j.get("task_url")]
+        recent = [j for j in relevant if number(j.get("request", {}).get("mjd_max"), -np.inf) >= as_of - a["refresh_days"]]
+        if uncertain:
+            rows.append(dict(object_key=target["object_key"], state="submission_outcome_uncertain", detail="Inspect existing ATLAS queue before retrying"))
+            continue
+        if recent:
+            rows.append(dict(object_key=target["object_key"], state="reusing_existing_request", detail="No duplicate forced-photometry submission"))
+            continue
+        if client is None:
+            rows.append(dict(object_key=target["object_key"], state="not_configured", detail="ATLAS_TOKEN is absent"))
+            continue
+        try:
+            runtime.check_time()
+            client.submit(target["object_key"], float(target["ra"]), float(target["dec"]),
+                          float(math.floor(as_of - a["lookback_days"])), float(as_of))
+            rows.append(dict(object_key=target["object_key"], state="queued", detail="Will collect when ready; no waiting loop"))
+            state = json.loads(path.read_text())
+        except (AccessError, ValueError) as exc:
+            rows.append(dict(object_key=target["object_key"], state="submission_failed_or_uncertain", detail=str(exc)))
+            # The client writes state before POST; never retry an uncertain submission.
+            state = json.loads(path.read_text()) if path.exists() else state
+    checks = 0
+    for request_id, job in state.items():
+        match = next((t for t in candidates.to_dict("records") if same_position(job, t)), None)
+        if match is None:
+            continue
+        result = job.get("result_path")
+        try:
+            if not result and job.get("task_url") and client and checks < a["max_pending_checks"]:
+                runtime.check_time()
+                checks += 1
+                result = client.download_if_ready(job["task_url"], runtime.cache / "atlas_raw" / (request_id + ".txt"))
+                if result:
+                    job["result_path"], job["state"] = str(result), "complete"
+                else:
+                    rows.append(dict(object_key=match["object_key"], state="pending", detail="Checked once"))
+            if result and Path(result).exists():
+                data = parse_atlas_text(Path(result).read_text(), match["object_key"], str(result))
+                histories.append(data)
+                rows.append(dict(object_key=match["object_key"], state="collected", detail=f"{len(data)} ATLAS measurements"))
+        except (AccessError, ValueError, OSError) as exc:
+            rows.append(dict(object_key=match["object_key"], state="collection_failed", detail=str(exc)))
+    if state:
+        json_file(path, state)
+    columns = ["object_key", "state", "detail"]
+    return pd.concat(histories, ignore_index=True) if histories else empty_photometry(), pd.DataFrame(rows, columns=columns)
+
+
+REQUIRED_TARGET_COLUMNS = ["sel_objid", "ra", "dec", "merit", "cadence", "n_exposures", "dark_only",
+                           "opt_brightness", "ir_brightness", "fiber_type", "observe_from", "observe_until"]
+
+
+def validate_targets(targets):
+    issues = []
+    if set(REQUIRED_TARGET_COLUMNS) - set(targets):
+        return ["Required target columns are missing"]
+    if targets.empty:
+        return []
+    ids = targets.sel_objid.fillna("").astype(str)
+    if not ids.str.len().between(1, 32).all() or ids.duplicated().any():
+        issues.append("sel_objid must be unique and 1 to 32 characters long")
+    for name, low, high, right in (("ra", 0, 360, False), ("dec", -90, 90, True), ("merit", 0, 1, True)):
+        v = pd.to_numeric(targets[name], errors="coerce")
+        if not (np.isfinite(v) & v.ge(low) & (v.le(high) if right else v.lt(high))).all():
+            issues.append("Invalid " + name)
+    for name in ("opt_brightness", "ir_brightness"):
+        if not targets[name].isin(["B", "I", "F"]).all():
+            issues.append("Invalid " + name)
+    if not targets.fiber_type.isin(["BOSS", "APOGEE"]).all():
+        issues.append("Invalid fiber_type")
+    if not targets.dark_only.map(lambda v: isinstance(v, (bool, np.bool_))).all():
+        issues.append("dark_only must be boolean")
+    n = pd.to_numeric(targets.n_exposures, errors="coerce")
+    if not (np.isfinite(n) & n.ge(1) & n.eq(np.floor(n))).all():
+        issues.append("n_exposures must be a positive integer")
+    if targets.cadence.fillna("").astype(str).eq("").any():
+        issues.append("cadence must be supplied")
+    f, t = pd.to_numeric(targets.observe_from, errors="coerce"), pd.to_numeric(targets.observe_until, errors="coerce")
+    if not (np.isfinite(f) & np.isfinite(t) & t.gt(f)).all():
+        issues.append("Invalid MJD observation window")
+    return issues
+
+
+def target_table(top, bins, config, observing_mjd):
+    o = config["observing"]
+    targets = pd.DataFrame(index=top.index)
+    def identifier(row):
+        name = str(row.get("tns_name") or row["object_key"])
+        return name if len(name) <= 32 else "sara_" + hashlib.sha256(name.encode()).hexdigest()[:24]
+    targets["sel_objid"] = top.apply(identifier, axis=1) if len(top) else pd.Series(dtype=str)
+    for name in ("ra", "dec", "merit"):
+        targets[name] = top[name].astype(float)
+    for name in ("cadence", "n_exposures", "dark_only", "ir_brightness", "fiber_type", "search_radius"):
+        targets[name] = o[name]
+    targets["opt_brightness"] = top.latest_mag.map(lambda m: "B" if m < 13 else "I" if m < 16 else "F")
+    targets["observe_from"] = float(observing_mjd)
+    targets["observe_until"] = float(observing_mjd + o["valid_days"])
+    bandpasses = {}
+    if len(bins) and len(top):
+        good = bins[bins.object_key.isin(top.object_key) & bins.snr.ge(config["cuts"]["snr_min"])]
+        for (survey, band), group in good.groupby(["survey", "band"], sort=True):
+            slug = re.sub(r"[^a-z0-9]+", "_", str(survey).lower() + "_" + str(band).lower()).strip("_")
+            latest = group.sort_values("mjd").drop_duplicates("object_key", keep="last").set_index("object_key")
+            for prefix, name in (("sel_mag_", "mag"), ("sel_mag_err_", "magerr"), ("sel_mag_mjd_", "mjd")):
+                targets[prefix + slug] = top.object_key.map(latest[name])
+            bandpasses[slug] = {"system": "AB", "mag_type": "psf_difference_or_host_subtracted",
+                "err_metric": "1sigma", "survey": str(survey), "band": str(band),
+                "measurement": "inverse-variance daily flux bin"}
+    return targets.reindex(columns=REQUIRED_TARGET_COLUMNS + [x for x in targets if x not in REQUIRED_TARGET_COLUMNS]), bandpasses
+
+
+def export_run(folder, review, top, bins, photometry, colours, reports, history_status, atlas_status,
+               config, runtime, started, mode, as_of, publish=False):
+    as_of = float(as_of)
+    name = config["selector"]["name"]
+    stamp = folder.name
+    stem = name + "_" + stamp
+    observed = float(Time(datetime.now(timezone.utc)).mjd)
+    targets, bandpasses = target_table(top, bins, config, observed)
+    paths = {}
+    empty_columns = {
+        "tns_reports": ["object_key", "survey", "instrument", "band", "unit", "mjd", "flux", "fluxerr", "photometry_kind", "used_for_features", "exclusion_reason"],
+        "history_status": ["object_key", "native_key", "status", "points"],
+        "colour_measurements": ["object_key", "survey", "pair", "colour", "error", "mjd", "dt", "limit"],
+        "nightly_bins": PHOT_COLUMNS + ["fit_series", "night", "n_raw", "snr"],
+    }
+    for label, table in (("ranked_candidates", top), ("candidate_audit", review), ("combined_photometry", photometry),
+                         ("nightly_bins", bins), ("colour_measurements", colours), ("tns_reports", reports),
+                         ("history_status", history_status), ("atlas_status", atlas_status), (stem + "_targets", targets)):
+        path = folder / (label + ".csv")
+        if table.empty and not len(table.columns):
+            table = pd.DataFrame(columns=empty_columns.get(label, []))
+        atomic_text(path, table.to_csv(index=False, float_format="%.9f"))
+        paths[label] = path.name
+    schema_issues = validate_targets(targets)
+    publication_issues = []
+    selector = config["selector"]
+    if mode != "live":
+        publication_issues.append("Synthetic demo run")
+    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", selector["repo"]):
+        publication_issues.append("Real GitHub repository URL has not been configured")
+    if not config["observing"]["ir_policy_confirmed"]:
+        publication_issues.append("IR brightness F is a prototype setting; confirm the BOSS policy")
+    if observed - as_of > config["cuts"]["max_current_mag_age_days"] or as_of > observed + 60 / 86400:
+        publication_issues.append("Search cutoff is too old or in the future for a current collector run")
+    if runtime.issues:
+        publication_issues.append("Incomplete input coverage; see source_issues")
+    publication_issues.extend(schema_issues)
+    if not len(top) and len(review) and "selected" in review and review.selected.any():
+        publication_issues.append("Unexpected empty shortlist")
+    # The draft has exactly the documented selector_run keys. A draft suffix
+    # keeps unregistered test output outside the Collector's *_meta.yaml pattern.
+    meta = {"selector_run": {"selector": name, "repo": selector["repo"], "tag": selector["tag"],
+        "time_started": started.astimezone(ZoneInfo("America/Denver")).isoformat(),
+        "time_datafile": datetime.now(ZoneInfo("America/Denver")).isoformat(),
+        "chpc_username": selector["chpc_username"], "mode": "singular", "datafile": stem + "_targets.csv",
+        "cmd": shlex.join([sys.executable] + sys.argv), "logfile": "run.log"},
+        "bandpasses": bandpasses,
+        "prototype": {"execution_mode": mode, "merit_is_probability": False,
+            "search_end_mjd_utc": as_of, "top_n_requested": config["ranking"]["top_n"],
+            "targets_returned": len(top), "source_issues": runtime.issues,
+            "publication_issues": publication_issues,
+            "atlas_note": "New jobs apply only to pre-ATLAS top candidates; pending jobs are not awaited",
+            "ranking": config["ranking"], "cuts": config["cuts"],
+            "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}}
+    suffix = "_meta.yaml" if publish and not publication_issues else "_draft.yaml"
+    meta_path = folder / (stem + suffix)
+    # Publish marker is written last, after the complete CSV and diagnostics.
+    atomic_text(meta_path, yaml.safe_dump(meta, sort_keys=False, allow_unicode=True))
+    validation = {"mode": mode, "targets": len(top), "target_schema_issues": schema_issues,
+                  "source_issues": runtime.issues, "publication_issues": publication_issues,
+                  "collector_marker_written": suffix == "_meta.yaml", "metadata": meta_path.name,
+                  "paths": paths, "events": runtime.events}
+    json_file(folder / "validation.json", validation)
+    atomic_text(folder / "config_used.yaml", yaml.safe_dump(config, sort_keys=False))
+    return validation
+
+
+def demo_data(config, as_of):
+    """Synthetic candidates only: exercise top-30, merging, exclusions and ranking."""
+    rng = np.random.default_rng(721)
+    seeds, rows = [], []
+    for i in range(40):
+        key = f"TNS:demo_{i:03d}"
+        seeds.append(dict(object_key=key, object_id=f"demo_{i:03d}", survey="LSST", ra=20. + i,
+            dec=30., tns_name=f"demo_{i:03d}", tns_prefix="AT", tns_type="", sherlock="NT",
+            sep_arcsec=.2 if i != 39 else 1.5, first_mjd=as_of - 20, last_mjd=as_of - .2,
+            summary_mag=19., native_keys=f"LSST:demo_{i};ZTF:demo_{i}", identity_ambiguous=False,
+            ea_match=False, ea_status="not_checked", ep_match=False, ep_status="no_notice_data"))
+        rate = .012 + i * .002
+        if i == 36:
+            rate = -.03
+        if i == 37:
+            rate = .50
+        for survey in ("LSST", "ZTF"):
+            for band in ("g", "r"):
+                for age in (12., 9., 6., 3., 1., .2):
+                    t = as_of - age + (0.03 if band == "r" else 0.)
+                    colour = .6 if i == 38 else -.15
+                    mag = 18.8 + rate * (as_of - t) + (0.2 if survey == "ZTF" else 0.) + (-colour if band == "r" else 0.)
+                    mag += rng.normal(0, .004)
+                    f = float(ab_to_ujy(mag))
+                    rows.append(_row(key, survey, "synthetic", band, t, flux=f,
+                        err=f * np.log(10) / 2.5 * .025, quality=.99,
+                        measurement_id=f"{i}:{survey}:{band}:{age}", origin_id=f"demo_{i}",
+                        series=f"{survey}:{band}:difference"))
+    return pd.DataFrame(seeds), rows_to_photometry(rows), pd.DataFrame(), pd.DataFrame()
+
+
+@contextmanager
+def run_lock(cache):
+    cache.mkdir(parents=True, exist_ok=True)
+    with (cache / "selector.lock").open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise AccessError("Another selector run is using this cache") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=["demo", "live"], default="demo")
+    parser.add_argument("--config", default=str(Path(__file__).with_name("config.yaml")))
+    parser.add_argument("--env-file", default=os.getenv("TDE_ENV_FILE", "~/TDE_private/credentials.env"))
+    parser.add_argument("--output-root")
+    parser.add_argument("--cache-dir")
+    parser.add_argument("--as-of", help="UTC cutoff in ISO format; default is now")
+    parser.add_argument("--no-atlas", action="store_true")
+    parser.add_argument("--publish", action="store_true", help="Write Collector *_meta.yaml only when configuration and coverage checks pass")
+    args = parser.parse_args(argv)
+    root = Path(__file__).resolve().parent
+    started = datetime.now(timezone.utc)
+    folder = None
+    try:
+        config = read_config(args.config)
+        if args.mode == "live":
+            env_path = Path(args.env_file).expanduser()
+            if env_path.exists():
+                load_dotenv(env_path, override=False)
+        if args.no_atlas:
+            config["atlas"]["enabled"] = False
+        output = resolve_path(args.output_root or config["runtime"]["output_root"], root)
+        cache = resolve_path(args.cache_dir or config["runtime"]["cache_dir"], root)
+        stamp = started.astimezone(ZoneInfo("America/Denver")).strftime("%Y%m%dT%H%M%S_%f%z")
+        folder = output / stamp
+        folder.mkdir(parents=True, exist_ok=False)
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+            handlers=[logging.StreamHandler(), logging.FileHandler(folder / "run.log")], force=True)
+        as_of = float(Time(args.as_of, scale="utc").mjd) if args.as_of else float(Time(started).mjd)
+        runtime = Runtime(config, cache)
+        with run_lock(cache):
+            if args.mode == "demo":
+                candidates, photometry, histories, reports = demo_data(config, as_of)
+            else:
+                candidates, photometry, histories, reports = live_data(config, root, runtime, as_of)
+            review, top, bins, colours = evaluate(candidates, photometry, config, as_of)
+            atlas = pd.DataFrame(columns=["object_key", "state", "detail"])
+            if args.mode == "live" and config["atlas"]["enabled"]:
+                extra, atlas = atlas_histories(candidates, top, runtime, as_of, submit=True)
+                if len(extra):
+                    photometry = clean_photometry(pd.concat([photometry, extra], ignore_index=True))
+                    review, top, bins, colours = evaluate(candidates, photometry, config, as_of)
+            result = export_run(folder, review, top, bins, photometry, colours, reports, histories,
+                                atlas, config, runtime, started, args.mode, as_of, publish=args.publish)
+        LOG.info("%s run: selected %s of %s reviewed candidates; outputs: %s", args.mode, len(top), len(review), folder)
+        if args.mode == "demo":
+            LOG.info("All demo targets are synthetic. No network requests or ATLAS jobs were made.")
+        if runtime.issues:
+            LOG.warning("Input coverage incomplete: %s issues; see validation.json", len(runtime.issues))
+        if args.publish and not result["collector_marker_written"]:
+            LOG.error("Collector publication requested but checks are incomplete; draft files were saved")
+            return 2
+        return 3 if runtime.issues else 0
+    except (AccessError, ValueError, OSError, KeyError) as exc:
+        # Avoid tracebacks containing authenticated URLs or responses.
+        message = str(exc)
+        for key, value in os.environ.items():
+            if any(k in key for k in ("TOKEN", "PASSWORD", "SECRET", "API_KEY")) and len(value) >= 6:
+                message = message.replace(value, "[redacted]")
+        LOG.error("Selector stopped: %s", message)
+        if folder:
+            json_file(folder / "failure.json", {"error": message, "collector_marker_written": False})
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
