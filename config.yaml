@@ -4,11 +4,11 @@ selector:
   name: trig_tde_sara
   owner: Sara Faris
   chpc_username: u6080952
-  repo: ''
+  repo: 'https://github.com/SaraFaris452/trig_tde_sara_v1'
   tag: 0.1.0
   mode: singular
 discovery:
-  lookback_days: 1.0
+  lookback_days: 20.0
   pool_days: 30.0
   surveys:
   - LSST
