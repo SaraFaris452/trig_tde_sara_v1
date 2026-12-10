@@ -1,14 +1,13 @@
-# Prototype settings. Maximum rise = 0.4 mag/day; ATLAS top 3.
-# Full sky follows the manual notebook; use dec_min: 0 for the northern programme.
+# Live settings: discovery <=23, observing <=21, ATLAS top 10. Missing features stay provisional.
 selector:
   name: trig_tde_sara
   owner: Sara Faris
   chpc_username: u6080952
-  repo: 'https://github.com/SaraFaris452/trig_tde_sara_v1'
-  tag: 0.2.0
+  repo: https://github.com/SaraFaris452/trig_tde_sara_v1
+  tag: 0.3.0
   mode: singular
 discovery:
-  lookback_days: 20.0
+  lookback_days: 30.0
   pool_days: 30.0
   surveys:
   - LSST
@@ -21,6 +20,7 @@ discovery:
   max_tns_seeds: 30
   tns_staged_file: null
   crossmatch_radius_arcsec: 0.7
+  mag_limit: 23.0
 cuts:
   mag_limit: 21.0
   nuclear_radius_arcsec: 1.0
@@ -33,24 +33,24 @@ cuts:
   excluded_tns_prefixes:
   - SN
   - CV
+  - VS
   - AGN
   exclude_confirmed_sne: true
   blue_limits:
-    g-r: 0.1
-    r-i: 0.1
-    u-g: 0.0
+    g-r: 0.3
+    r-i: 0.2
+    i-z: 0.2
   colour_dt_days: 1.0
-  colour_sigma: 0.0
+  colour_sigma: 2.0
   rise_window_days: 14.0
-  min_rise_span_days: 2.0
-  min_rise_bins: 3
+  min_rise_span_days: 0.5
+  min_rise_bins: 2
   trend_sigma: 2.0
   max_rise_rate: 0.4
   max_reduced_chi2: 25.0
-  # Fit-quality warning threshold; no longer a veto on observed brightening.
   bin_days: 0.5
   recent_rise_window_days: 6.0
-  min_recent_rise_span_days: 1.0
+  min_recent_rise_span_days: 0.5
   rate_fit_order: 2
   min_quadratic_bins: 5
   snr_min: 5.0
@@ -58,29 +58,36 @@ cuts:
   max_current_mag_age_days: 3.0
   dec_min: -90.0
   dec_max: 90.0
+  fade_sigma: 3.0
+  rate_sigma: 2.0
 ranking:
   top_n: 30
   colour_weight: 0.5
   rise_weight: 0.5
   colour_scale_mag: 0.15
   rise_scale_mag_per_day: 0.05
-  ea_bonus: 0.0
+  ea_bonus: 0.03
   ep_bonus: 0.0
+  tde_bonus: 0.05
 context:
   ea_file: data/ea_spectroscopic.csv
   ea_radius_arcsec: 2.0
   agn_file: null
   ep_file: data/ep_notices.jsonl
   ep_max_dt_days: 30.0
+  known_tde_file: data/known_tdes.csv
+  known_tde_radius_arcsec: 1.0
 tns:
   photometry: true
   trusted_difference_instruments: []
   band_map: {}
+  cache_hours: 24.0
+  min_request_interval_seconds: 3.0
 atlas:
   enabled: true
-  top_n: 3
+  top_n: 10
   lookback_days: 120.0
-  refresh_days: 7.0
+  refresh_days: 1.0
   max_pending_checks: 10
 observing:
   cadence: dark_1x4
@@ -98,3 +105,37 @@ runtime:
   request_budget: 80
   timeout_seconds: 30
   max_runtime_seconds: 900
+  history_cache_hours: 168.0
+ml:
+  enabled: true
+  max_targets: 60
+  cache_hours: 24.0
+  contaminant_probability: 0.5
+  contaminant_classes:
+  - AGN
+  - QSO
+  - Quasar
+  - Blazar
+  - BL Lac
+  - CV
+  - CV/Nova
+  - Nova
+  - YSO
+  - VS
+  - Variable Star
+  - LPV
+  - Mira
+  - SR
+  - RRL
+  - RR Lyrae
+  - RRab
+  - RRc
+  - CEP
+  - Cepheid
+  - DSCT
+  - delta Scuti
+  - EA
+  - EB/EW
+  - ECL
+  - EB
+  - EW

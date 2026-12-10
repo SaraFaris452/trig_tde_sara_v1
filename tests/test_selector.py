@@ -65,11 +65,13 @@ def test_single_visit_per_survey_cannot_bridge_an_unmeasured_gap(config):
     assert fit["trend"] == "insufficient"
 
 
-def test_conflicting_independent_band_trends_are_held(config):
+def test_conflicting_independent_band_trends_are_mixed_and_kept(config):
     data = pd.concat([lightcurve("LSST", "g", rate=.05), lightcurve("LSST", "r", rate=-.04)])
     fit = s.joint_trend(s.nightly_bins(data, config, ASOF), config, ASOF)
-    assert fit["trend"] in {"conflicting", "variable"}
-    assert fit["rising_series"] and fit["fading_series"]
+    assert fit["trend"] == "mixed"
+    assert fit["rising_series"] and (fit["fading_series"] or fit["uncertain_series"])
+    target = pd.DataFrame([candidate("TNS:example", "LSST", 10., "2026example")])
+    assert s.evaluate(target, data, config, ASOF)[0].selected.iloc[0]
 
 
 def test_future_and_total_flux_do_not_change_current_trend(config):
@@ -230,7 +232,7 @@ def test_incomplete_singular_run_does_not_publish_a_replacement(config, tmp_path
     assert not list(tmp_path.glob("*_meta.yaml"))
 
 
-def test_atlas_only_top3_and_reuses_queued_jobs(config, tmp_path, monkeypatch):
+def test_atlas_only_top10_and_reuses_queued_jobs(config, tmp_path, monkeypatch):
     candidates, phot, _, _ = s.demo_data(config, ASOF)
     _, top, _, _ = s.evaluate(candidates, phot, config, ASOF)
     submissions = []
@@ -249,7 +251,7 @@ def test_atlas_only_top3_and_reuses_queued_jobs(config, tmp_path, monkeypatch):
     runtime = s.Runtime(config, tmp_path)
     s.atlas_histories(candidates, top, runtime, ASOF, submit=True)
     s.atlas_histories(candidates, top, runtime, ASOF + .1, submit=True)
-    assert submissions == top.object_key.head(3).tolist()
+    assert submissions == top.object_key.head(10).tolist()
 
 
 def test_bad_config_and_invalid_merit_fail_clearly(config, tmp_path):
@@ -389,13 +391,13 @@ def test_recent_plateau_is_not_selected_from_an_older_rise(config):
     assert fit["trend"] == "flat"
 
 
-def test_latest_significant_decline_overrides_earlier_brightening(config):
+def test_latest_decline_after_an_observed_rise_is_mixed(config):
     data = lightcurve(ages=(5.5, 4., 2., .2), rate=.15)
     last = data.mjd.idxmax()
     data.loc[last, "flux_ujy"] = s.ab_to_ujy(19.7)
     data.loc[last, "fluxerr_ujy"] = s.ab_to_ujy(19.7) * .01
     fit = s.joint_trend(s.nightly_bins(data, config, ASOF), config, ASOF)
-    assert fit["trend"] == "fading"
+    assert fit["trend"] == "mixed"
 
 
 def test_half_day_bins_keep_different_halves_of_same_utc_day(config):
@@ -409,7 +411,9 @@ def test_unfetched_history_is_not_recorded_as_a_measured_colour_failure(config):
     target = pd.DataFrame([candidate("LSST:unknown", "LSST", 10., "2026unknown")])
     review, top, _, _ = s.evaluate(target, s.empty_photometry(), config, ASOF)
     row = review.iloc[0]
-    assert not len(top)
+    assert len(top) == 1
+    assert row.selected
+    assert not row.observing_eligible
     assert row.assessment_state == "not_assessed"
     assert row.trend == "not_assessed"
     assert row.history_state == "not_processed"
@@ -485,3 +489,344 @@ def test_tns_lagging_base_is_bridged_by_daily_then_hourly_deltas(config, tmp_pat
     assert table.set_index("name").loc["2026one", "type"] == "SN Ia"
     assert bool(runtime.issues) is missing_hour
     assert ("2026two" in set(table.name)) is (not missing_hour)
+
+
+def named_target(**extra):
+    return pd.DataFrame([{**candidate("TNS:example", "LSST", 10., "2026example"), **extra}])
+
+
+def test_two_independent_epochs_and_missing_colour_are_kept(config):
+    data = lightcurve(ages=(2., .2), rate=.06)
+    review, top, _, _ = s.evaluate(named_target(), data, config, ASOF)
+    assert len(top) == 1 and review.trend.iloc[0] == "rising"
+    assert review.rise_rate.iloc[0] == pytest.approx(.06)
+    assert "colour_missing_kept" in review.review_flags.iloc[0]
+    assert len(s.observing_top(review, config)) == 1
+
+
+def test_clear_recent_fading_is_rejected_without_using_a_rate_fit(config, monkeypatch):
+    def no_rate(*args):
+        raise ValueError("No fit available")
+    monkeypatch.setattr(s, "fit_series_rate", no_rate)
+    review, top, _, _ = s.evaluate(named_target(), lightcurve(rate=-.2), config, ASOF)
+    assert not len(top)
+    assert review.trend.iloc[0] == "fading"
+    assert "convincingly fading" in review.reasons.iloc[0]
+
+
+def test_missing_rate_and_a_recent_plateau_stay_provisional(config, monkeypatch):
+    def no_rate(*args):
+        raise ValueError("No fit available")
+    monkeypatch.setattr(s, "fit_series_rate", no_rate)
+    review, top, _, _ = s.evaluate(named_target(), lightcurve(rate=0.), config, ASOF)
+    assert len(top) == 1
+    assert review.trend.iloc[0] == "flat"
+    assert np.isnan(review.rise_rate.iloc[0])
+    assert review.rise_score.iloc[0] == .5
+
+
+def test_one_compatible_blue_colour_wins_over_other_red_colours(config):
+    data = pd.concat([lightcurve(band="g"), lightcurve(band="r", offset=.1),
+                      lightcurve(band="i", offset=-.8), lightcurve(band="z", offset=-1.6)])
+    review, top, _, colours = s.evaluate(named_target(), data, config, ASOF)
+    assert len(top) == 1
+    assert colours.set_index("pair").loc["r-i", "colour"] > .8
+    assert review.colour_state.iloc[0] == "blue_compatible"
+
+
+def test_colour_uncertainty_is_allowed_and_clear_red_is_rejected(config):
+    for offset, expected in ((-.34, True), (-1., False)):
+        data = pd.concat([lightcurve(band="g"), lightcurve(band="r", offset=offset)])
+        review, _, _, _ = s.evaluate(named_target(), data, config, ASOF)
+        assert bool(review.selected.iloc[0]) is expected
+
+
+def test_rate_limit_uses_uncertainty_not_a_noisy_point_estimate(config, monkeypatch):
+    original = s.fit_series_rate
+    def uncertain_rate(group, cuts):
+        fit = original(group, cuts)
+        fit.update(rise_rate=.43, rise_rate_err=.10)
+        return fit
+    monkeypatch.setattr(s, "fit_series_rate", uncertain_rate)
+    assert s.evaluate(named_target(), lightcurve(), config, ASOF)[0].selected.iloc[0]
+
+
+def test_faint_initial_detection_can_be_rescued_by_new_atlas(config):
+    old = lightcurve(ages=(20.,), rate=0., offset=4.)  # 23 mag, twenty days ago
+    first, top, _, _ = s.evaluate(named_target(summary_mag=23.), old, config, ASOF)
+    assert len(top) == 1
+    assert not first.observing_eligible.iloc[0]
+    atlas = lightcurve("ATLAS", "o", ages=(.2,), rate=0., offset=1.)  # 20 mag
+    merged = s.clean_photometry(pd.concat([old, atlas]))
+    final, _, _, _ = s.evaluate(named_target(summary_mag=23.), merged, config, ASOF)
+    assert final.latest_mag.iloc[0] == pytest.approx(20.)
+    assert final.latest_survey.iloc[0] == "ATLAS"
+    assert final.observing_eligible.iloc[0]
+    assert final.atlas_points.iloc[0] == 1
+
+
+def test_newest_faint_detection_is_not_replaced_by_an_old_bright_peak(config):
+    data = pd.concat([lightcurve("LSST", "g", ages=(2.,), rate=0., offset=-1.),
+                      lightcurve("ATLAS", "o", ages=(.2,), rate=0., offset=2.2)])
+    review, top, _, _ = s.evaluate(named_target(), data, config, ASOF)
+    assert len(top) == 1  # retained for ATLAS/continued review
+    assert review.latest_mag.iloc[0] == pytest.approx(21.2)
+    assert not review.observing_eligible.iloc[0]
+    assert not len(s.observing_top(review, config))
+
+
+def test_exactly_21_mag_passes_final_brightness_cut(config):
+    data = lightcurve(ages=(.2,), rate=0., offset=2.)
+    review, _, _, _ = s.evaluate(named_target(), data, config, ASOF)
+    assert review.observing_eligible.iloc[0]
+
+
+def test_broker_summary_without_a_calibrated_epoch_is_provisional_only(config):
+    review, top, _, _ = s.evaluate(named_target(summary_mag=18.), s.empty_photometry(), config, ASOF)
+    assert len(top) == 1 and review.selected.iloc[0]
+    assert review.brightness_state.iloc[0] == "broker_summary_unverified"
+    assert not review.observing_eligible.iloc[0]
+
+
+@pytest.mark.parametrize("label", ["AGN", "QSO", "Blazar", "CV/Nova", "Nova", "YSO", "LPV", "RR Lyrae", "EB/EW"])
+def test_ml_contaminants_above_half_are_removed(config, label):
+    probability = json.dumps([dict(classifier_name="test_lc", classifier_version="v1", class_name=label, probability=.51)])
+    review, top, _, _ = s.evaluate(named_target(ml_probabilities=probability), lightcurve(), config, ASOF)
+    assert not len(top)
+    assert review.ml_veto.iloc[0]
+    assert label in review.ml_veto_detail.iloc[0]
+
+
+@pytest.mark.parametrize("label", ["SN", "SN Ia", "SN IIb", "SNIIn", "SLSN", "SNIbc"])
+def test_all_ml_sn_predictions_stay(config, label):
+    probability = json.dumps([dict(classifier_name="test_lc", classifier_version="v1", class_name=label, probability=.99)])
+    review, top, _, _ = s.evaluate(named_target(ml_probabilities=probability), lightcurve(), config, ASOF)
+    assert len(top) == 1 and not review.ml_veto.iloc[0]
+
+
+def test_half_probability_and_missing_classifier_are_not_vetoes(config):
+    for records in ([], [dict(classifier_name="model", class_name="AGN", probability=.5)],
+                    [dict(class_name="AGN", probability=.99)]):
+        review, top, _, _ = s.evaluate(named_target(ml_probabilities=json.dumps(records)), lightcurve(), config, ASOF)
+        assert len(top) == 1 and not review.ml_veto.iloc[0]
+
+
+def test_tns_classified_sn_is_excluded_even_when_ml_sn_predictions_are_allowed(config):
+    probability = json.dumps([dict(classifier_name="model", class_name="SN Ia", probability=.99)])
+    review, top, _, _ = s.evaluate(named_target(tns_prefix="SN", tns_type="SN Ia", ml_probabilities=probability), lightcurve(), config, ASOF)
+    assert not len(top)
+    assert "spectroscopically classified SN" in review.reasons.iloc[0]
+
+
+def test_tde_bonus_only_exists_if_a_model_actually_supplies_tde_probability(config):
+    base = s.evaluate(named_target(), lightcurve(), config, ASOF)[0].merit.iloc[0]
+    probability = json.dumps([dict(classifier_name="new_model", classifier_version="v2", class_name="TDE", probability=.8)])
+    review, _, _, _ = s.evaluate(named_target(ml_probabilities=probability), lightcurve(), config, ASOF)
+    assert review.ml_tde_class_available.iloc[0]
+    assert review.merit.iloc[0] == pytest.approx(base + config["ranking"]["tde_bonus"] * .8)
+
+
+def test_nested_ml_payload_preserves_model_version_and_caches(config, tmp_path, monkeypatch):
+    payload = [{"classifier_name": "lc_classifier", "classifier_version": "test_v1",
+                "probabilities": [{"class_name": "SN Ia", "probability": .8}, {"class_name": "AGN", "probability": .1}]}]
+    calls = []
+    def get(url, **kwargs):
+        calls.append(url)
+        return s.SimpleNamespace(status_code=200, json=lambda: payload)
+    monkeypatch.setattr(s.requests, "get", get)
+    target = named_target(native_keys="ZTF:ZTF26example")
+    review, _, _, _ = s.evaluate(target, lightcurve(), config, ASOF)
+    runtime = s.Runtime(config, tmp_path)
+    enriched, probabilities, _ = s.fetch_ml(target, review, runtime)
+    assert set(probabilities.classifier_version) == {"test_v1"}
+    assert len(probabilities) == 2
+    assert s.evaluate(enriched, lightcurve(), config, ASOF)[0].selected.iloc[0]
+    s.fetch_ml(target, review, runtime)
+    assert len(calls) == 1
+
+
+def test_discovery_is_30_days_to_23_mag_without_an_early_21_mag_cut(config):
+    namespace = s.search_namespace(config)
+    assert namespace.lookback_days == 30.
+    for survey in ("ZTF", "LSST"):
+        query = s.build_lasair_query(survey, namespace, ASOF)
+        if survey == "ZTF":
+            assert "objects.gmag <= 23.000000" in query["conditions"]
+            assert "objects.gmag <= 21.000000" not in query["conditions"]
+        else:
+            assert f"{10**((31.4-23)/2.5):.8f}" in query["conditions"]
+
+
+def test_history_queue_gives_both_surveys_a_turn_and_rotates(config, tmp_path):
+    rows = [candidate(f"ZTF:{i}", "ZTF", 10. + i, f"2026z{i}") for i in range(20)]
+    rows += [candidate(f"LSST:{i}", "LSST", 50. + i, f"2026l{i}") for i in range(4)]
+    config["discovery"]["max_history_targets"] = 4
+    runtime = s.Runtime(config, tmp_path)
+    first, _ = s.fair_history_seeds(pd.DataFrame(rows), config, runtime)
+    assert first.survey.value_counts().to_dict() == {"LSST": 2, "ZTF": 2}
+    s.json_file(tmp_path / "history_progress.json", {key: {"last_attempt": s.time.time()} for key in first.object_key})
+    second, _ = s.fair_history_seeds(pd.DataFrame(rows), config, runtime)
+    assert not set(first.object_key).intersection(second.object_key)
+
+
+def test_query_keeps_completed_pages_after_later_rate_limit(tmp_path, monkeypatch):
+    client = s.LasairClient("ZTF", token="dummy_for_test", cache_dir=tmp_path)
+    def request(method, parameters):
+        if parameters["offset"]:
+            raise s.BudgetExceeded("try later", 3600)
+        return [{"object_id": "one"}, {"object_id": "two"}]
+    monkeypatch.setattr(client, "request", request)
+    rows, status = client.query_pages("x", "objects", "x > 0", page_size=2, max_rows=6)
+    assert len(rows) == 2
+    assert status["possibly_truncated"] and "try later" in status["page_error"]
+
+
+def test_tns_quota_headers_defer_the_next_request_without_another_http_call(tmp_path, monkeypatch):
+    for key, value in {"TNS_BOT_ID": "123", "TNS_BOT_NAME": "test_bot", "TNS_API_KEY": "dummy_for_test"}.items():
+        monkeypatch.setenv(key, value)
+    calls = []
+    def post(*args, **kwargs):
+        calls.append(1)
+        return s.SimpleNamespace(status_code=200, ok=True,
+            headers={"x-rate-limit-remaining": "0", "x-rate-limit-reset": "1800"},
+            json=lambda: {"id_code": 200, "data": {"objname": "2026one", "photometry": []}})
+    monkeypatch.setattr(s.requests, "post", post)
+    assert s.tns_object("2026one", tmp_path)["objname"] == "2026one"
+    with pytest.raises(s.BudgetExceeded, match="quota reset"):
+        s.tns_object("2026two", tmp_path)
+    assert len(calls) == 1
+
+
+def test_supplied_known_tdes_are_matched_by_position_and_tns_type(config, tmp_path):
+    pd.DataFrame([dict(tns_name="other_id", ra=10., dec=0.)]).to_csv(tmp_path / "known.csv", index=False)
+    config["context"]["known_tde_file"] = "known.csv"
+    target = named_target(tns_name="2026different")
+    result = s.add_context(target, config, tmp_path)
+    assert result.known_tde_match.iloc[0]
+    assert result.known_tde_status.iloc[0] == "positional_match"
+    target.ra = 20.
+    target.tns_type = "TDE"
+    assert s.add_context(target, config, tmp_path).known_tde_status.iloc[0] == "TNS_reported_TDE_type"
+
+
+def test_pending_atlas_is_not_duplicated_after_the_refresh_interval(config, tmp_path, monkeypatch):
+    target = named_target()
+    s.json_file(tmp_path / "atlas_jobs.json", {"old": {"request": {"ra": 10., "dec": 0., "mjd_max": ASOF - 3.},
+                "task_url": "https://fallingstar-data.com/forcedphot/queue/1/"}})
+    class PendingAtlas:
+        def __init__(self, **kwargs):
+            pass
+        def submit(self, *args):
+            pytest.fail("Pending ATLAS job was duplicated")
+        def download_if_ready(self, *args):
+            return None
+    monkeypatch.setenv("ATLAS_TOKEN", "dummy_for_test")
+    monkeypatch.setattr(s, "AtlasClient", PendingAtlas)
+    _, status = s.atlas_histories(target, target, s.Runtime(config, tmp_path), ASOF, submit=True)
+    assert "reusing_existing_request" in set(status.state)
+
+
+def test_atlas_only_refresh_rescues_brightness_without_other_services(config, tmp_path, monkeypatch):
+    source = tmp_path / "old_run"
+    source.mkdir()
+    named_target().to_csv(source / "candidate_audit.csv", index=False)
+    lightcurve(ages=(20.,), rate=0., offset=4.).to_csv(source / "combined_photometry.csv", index=False)
+    s.json_file(source / "validation.json", {"source_issues": []})
+    def forbidden(*args, **kwargs):
+        pytest.fail("ATLAS-only refresh called another service")
+    monkeypatch.setattr(s, "live_data", forbidden)
+    monkeypatch.setattr(s, "fetch_ml", forbidden)
+    monkeypatch.setattr(s.requests, "get", forbidden)
+    monkeypatch.setattr(s.requests, "post", forbidden)
+    def atlas(candidates, top, runtime, as_of, submit=False, collect=True):
+        assert not submit and collect
+        return lightcurve("ATLAS", "o", ages=(.1,), rate=0., offset=1.), pd.DataFrame([dict(object_key="TNS:example", state="collected", detail="test")])
+    monkeypatch.setattr(s, "atlas_histories", atlas)
+    result = s.main(["--mode", "live", "--refresh-run", str(source), "--as-of", s.Time(ASOF, format="mjd").isot,
+                     "--config", str(ROOT / "config.yaml"), "--env-file", str(tmp_path / "absent.env"),
+                     "--output-root", str(tmp_path / "output"), "--cache-dir", str(tmp_path / "cache")])
+    assert result == 0
+    run = next((tmp_path / "output").iterdir())
+    validation = json.loads((run / "validation.json").read_text())
+    assert validation["targets"] == 1
+    assert validation["selection_summary"]["provisional_candidates"] == 1
+    observing = pd.read_csv(run / "observing_candidates.csv")
+    assert observing.latest_mag.iloc[0] == pytest.approx(20.)
+    assert observing.latest_survey.iloc[0] == "ATLAS"
+    assert not validation["collector_marker_written"]
+
+
+def test_live_retrieval_retains_successes_and_defers_only_the_limited_survey(config, tmp_path, monkeypatch):
+    config["tns"]["photometry"] = False
+    config["discovery"]["tns_seeds"] = False
+    cached, calls = {}, []
+    monkeypatch.setattr(s, "download_tns", lambda *args: pd.DataFrame())
+    class Broker:
+        def __init__(self, survey, runtime):
+            self.survey, self.calls, self.audit = survey, 0, []
+        def query_pages(self, **query):
+            if query["conditions"].startswith("("):
+                return [], {"possibly_truncated": False}
+            survey = self.survey
+            row = dict(object_id="171234567891234567" if survey == "LSST" else "ZTF26example", ra=10. if survey == "LSST" else 20., dec=0.,
+                       n_alerts=2, sherlock="NT", sep_arcsec=.1, tns_name="2026one" if survey == "LSST" else "2026two")
+            if survey == "LSST":
+                row.update(first_native=ASOF - 2., last_native=ASOF - .2, latest_flux_njy=100000.)
+            else:
+                row.update(first_native=ASOF - 2. + 2400000.5, last_native=ASOF - .2 + 2400000.5, g_summary_mag=19., r_summary_mag=19.2)
+            return [row], {"possibly_truncated": False}
+        def cached_object(self, oid, last_mjd):
+            return cached.get(self.survey), self.survey in cached
+        def object(self, oid, refresh=False):
+            calls.append(self.survey)
+            self.calls += 1
+            if self.survey == "ZTF" and calls.count("ZTF") == 1:
+                raise s.BudgetExceeded("ZTF rate limited", 3600)
+            if self.survey == "LSST":
+                payload = {"diaObjectId": oid, "diaSourcesList": [dict(band="g", midpointMjdTai=ASOF-age,
+                            psfFlux=100000.-age*1000, psfFluxErr=1000., diaSourceId=i, reliability=.99) for i, age in enumerate((2., .2))]}
+            else:
+                payload = {"objectId": oid, "candidates": [dict(fid=1, jd=ASOF-age+2400000.5,
+                           magpsf=19.+age*.03, sigmapsf=.03, isdiffpos="t", candid=i, drb=.99) for i, age in enumerate((2., .2))]}
+            cached[self.survey] = payload
+            return payload
+    monkeypatch.setattr(s, "BoundedLasair", Broker)
+    runtime = s.Runtime(config, tmp_path)
+    first, photometry, histories, _ = s.live_data(config, ROOT, runtime, ASOF)
+    assert len(first) == 2
+    assert set(photometry.survey) == {"LSST"}
+    assert "deferred" in set(histories.status)
+    assert len([x for x in runtime.issues if "history retrieval" in x["stage"]]) == 1
+    second_runtime = s.Runtime(config, tmp_path)
+    _, photometry, histories, _ = s.live_data(config, ROOT, second_runtime, ASOF)
+    assert set(photometry.survey) == {"LSST", "ZTF"}
+    assert "cached" in set(histories.status)
+    assert calls.count("LSST") == 1
+    assert calls.count("ZTF") == 2
+
+
+def test_successful_broker_history_survives_an_hour_and_new_alert_invalidates_it(config, tmp_path, monkeypatch):
+    monkeypatch.setenv("LASAIR_ZTF_TOKEN", "dummy_for_test")
+    client = s.BoundedLasair("ZTF", s.Runtime(config, tmp_path))
+    calls = []
+    def post(*args, **kwargs):
+        calls.append(1)
+        return s.SimpleNamespace(status_code=200, ok=True, json=lambda: {"objectId": "ZTF26example", "candidates": []})
+    monkeypatch.setattr(client.session, "post", post)
+    client.object("ZTF26example")
+    path = next(client.cache.glob("*.json"))
+    old_time = s.time.time() - 3700
+    s.os.utime(path, (old_time, old_time))
+    payload, fresh = client.cached_object("ZTF26example", ASOF)
+    assert fresh and payload["objectId"] == "ZTF26example"
+    assert len(calls) == 1
+    _, fresh = client.cached_object("ZTF26example", float(s.Time.now().mjd) + .1)
+    assert not fresh
+
+
+def test_malformed_missing_ml_is_kept_and_exportable(config, tmp_path):
+    review, top, bins, colours = s.evaluate(named_target(ml_probabilities="not available"), lightcurve(), config, ASOF)
+    assert len(top) == 1
+    output = s.export_run(tmp_path, review, top, bins, lightcurve(), colours, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(),
+                          config, s.Runtime(config, tmp_path / "cache"), datetime.now(timezone.utc), "replay", ASOF)
+    assert output["targets"] == 1 and not output["target_schema_issues"]

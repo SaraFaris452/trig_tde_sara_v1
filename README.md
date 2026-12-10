@@ -1,303 +1,161 @@
-# Basic TRIGGER TDE selector
+# Sara's TRIGGER TDE candidate selector
 
-Prototype v0.2.0 prepared for Sara Faris (`u6080952`), 9 December 2026. This is a small
-GitHub-ready replacement for the discovery/automatic-selection workflow, with
-**one runtime Python file**, one editable configuration, and no notebooks,
-browser previews, plots, ML jobs, or emails. It runs once and exits.
+Version **0.3.0**, 10 December 2026. A single runtime Python script for a
+run-once live selector on Utah. Daily scheduling remains a separate step, after
+reviewing a live run. The intended daily time is **11:00 Utah local time
+(America/Denver, following MST/MDT)**.
 
-It identifies nuclear, blue, significantly rising transients, ranks the passing
-objects using the manual notebook's colour/rise rule, and exports **up to 30**.
-It never fills the list with failing objects to reach 30. A rank is a heuristic
-priority, **not a TDE classification or probability**.
+The scientific shortlist is deliberately inclusive. Missing measurements remain
+flagged candidates; they are not evidence of a blue rise or a TDE. A separate
+observing list requires a recent calibrated detection **at or brighter than
+21 mag**. No list is padded to reach 30, and merit is not a TDE probability.
 
-## Start with the offline example
+## Current selection
 
-Python 3.10 or later is required. Use a dedicated environment:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-python selector.py --mode demo
-```
-
-Demo mode needs no credentials and makes **no network requests**, including no
-ATLAS submissions. Its 40 synthetic objects include blue risers, a fading object,
-an object rising at 0.5 mag/day, a red object, and a non-nuclear object. It exports
-30 synthetic targets. See `examples/demo/` for an already generated run.
-
-## Science settings and ranking
-
-Edit `config.yaml`. Values are provisional, taken primarily from the supplied
-`01_discover_and_prioritize.ipynb`; the rise ceiling follows Sara's subsequent
-request. A missed measurement is never interpreted as evidence for a blue rise.
-
-| Setting | Initial value |
+| Step | Rule |
 | --- | --- |
-| Nuclear association | Sherlock `NT` or `SN`, offset strictly below 1 arcsec |
-| Exclusions | Known AGN/stellar context and configured TNS prefixes; classified SNe |
-| TNS membership | Reported objects, matching the supplied manual notebook; configurable |
-| Optical magnitude | At least one recent usable band brighter than 21 AB mag |
-| Detections / nights | At least 2 good detections on at least 2 UTC nights |
-| Blue evidence | At least one measured configured colour; all available configured colours must pass |
-| Colour limits | `g-r <= 0.1`, `r-i <= 0.1`, `u-g <= 0.0` |
-| Colour pairing | Same survey/instrument family, within 1 day; use latest supported pair |
-| History / bins | Last 14 days; inverse-variance **0.5-day** bins of signed transient flux |
-| Rise evidence | Per series: at least 3 history bins spanning 2 days; compare time-ordered flux means within the last 6 days, with at least 2 recent bins spanning 1 day and positive change above 2 measurement-error sigma |
-| Rate fit | Each series separately; quadratic with at least 5 recent bins, otherwise linear. Report interval-average and endpoint rates separately |
-| Maximum rise rate | **0.4 mag/day**; positive means brightening |
-| Current magnitude | A valid detection within the last 3 days |
-| Declination | Configurable; check the final `dec_min` / `dec_max` in `config.yaml` |
-| Ranked output | Up to 30 passing objects, highest merit first |
-| ATLAS | Request only the pre-ATLAS top 3; reuse a request for 7 days |
+| Initial discovery | Lasair LSST/ZTF activity within the last **30 days**, to **23 mag inclusive**. A 30-day pool also retains recent previously discovered objects. This is not a first-detection age cut. |
+| Nuclear context | Sherlock **NT or SN**, offset **strictly <1 arcsec**. Exclude known AGN/stellar context and ambiguous positional associations. |
+| TNS | Require a TNS counterpart by default. Exclude prefixes **SN, CV, VS, AGN**, and TNS-classified SNe. |
+| Trend | Use time-ordered flux measurements within each survey/filter/reference series. **Keep rising, mixed, flat, uncertain, or unmeasured trends. Remove convincingly fading trends.** |
+| Independent epochs | At least two detections separated by **0.5 day** can establish a trend. Bin signed flux in **0.5-day UTC intervals**; a shared bin boundary alone does not establish an independent epoch. |
+| Trend window | Examine the last 6 days within a retained 14-day feature window, with a usable latest visit within 3 days. Sparse or stale coverage remains unknown and is kept. |
+| Clear fading | Early-to-late flux decline >3 measurement-error sigma, a consistent latest independent decline >2 sigma, and no significant rising segment. Conflicting bands/segments remain mixed or uncertain. |
+| Rate | Independent weighted magnitude fit per series: quadratic with at least 5 bins, otherwise linear. Report interval-average and endpoint rates separately. **The fit and reduced chi-square do not decide the trend.** |
+| Maximum rise | Reject a measured positive rate only when its **2-sigma lower bound exceeds 0.4 mag/day**. Missing/uncertain rates remain candidates. Poor fits carry a flag and inflated rate errors. |
+| Blue colour | Broad prototype OR rule: **g−r ≤0.3 OR r−i ≤0.2 OR i−z ≤0.2**, allowing 2-sigma measurement uncertainty. The last condition is equivalent to z−i ≥−0.2. A blue-compatible pair wins over other red pairs. |
+| Red/missing colour | Reject only when **every available current supported colour** is confidently red. Missing or stale colours are kept and flagged. |
+| ML | Use available ALeRCE probabilities. Reject named contaminants with probability **strictly >0.5**: AGN/QSO/blazar, CV/nova, YSO, and configured stellar variables. **Keep every ML SN class and missing ML.** A supplied TDE probability adds a small bonus. |
+| ATLAS | Submit only the **first 10 provisionally ranked candidates** in this test. Reuse pending jobs. Merge returned data, then recalculate features, observing brightness and ranking. No queue-waiting loop. |
+| Final brightness | The **newest usable calibrated detection**, within 3 days, must be **≤21 mag**. An older bright peak cannot replace a newer faint detection. Missing, stale or fainter brightness stays in the provisional list. |
+| Final targets | Up to **30** candidates passing the scientific rules and final brightness gate. This does not imply complete light-curve coverage or a confirmed TDE classification. |
 
-The configured discovery lookback is the last **20 days of activity**, not a requirement that an
-object first appeared in that interval. A persistent 30-day candidate pool allows old,
-still-interesting objects to be reconsidered between new alerts. Changing this
-pool retention does not impose a first-detection age cut on newly discovered seeds.
+The colour thresholds, error multipliers, windows and scoring weights are
+editable prototype settings, not universal TDE boundaries. Blue nuclear SNe can
+pass. This is why candidate inspection and classification follow selection.
 
-The default budget processes up to 60 basic-eligible seed objects, prioritized by
-broker summary brightness before downloading histories. A larger input sample
-than that is explicitly marked incomplete; the top 30 are then only from the
-processed sample. Adjust this cap and the API budget together. Pagination also
-records a truncated query rather than treating it as a complete search.
+## Photometry and ranking
 
-The merit reproduces the manual notebook's scoring shape, using freshly measured
-features and the configured hard-colour limits:
+Available LSST, ZTF, TNS and returned ATLAS measurements are merged before
+calculating features. Duplicated copies of an exposure are removed. Flux signs,
+errors, quality flags, TAI/UTC conversion, survey filters, native identifiers and
+reference images are preserved. Different passbands or subtraction references
+are not joined into one artificial slope. Colours use near-time measurements
+within the same survey, at most one day apart.
 
-```text
-colour_score = mean(logistic((colour_limit - colour) / hypot(0.15, colour_error)))
-rise_score   = 0.5 + 0.5 * exp(-rise_rate / 0.05)   # for established risers
-merit        = 0.5 * colour_score + 0.5 * rise_score
-```
+TNS reports are all retained in `tns_reports.csv`. A report contributes to
+features only if units, errors, passband and transient/host-subtracted
+calibration are supported. Credentials provide access; they cannot supply
+missing calibration metadata. Unknown/Vega/total-host measurements are not
+silently treated as AB transient photometry. Configurable trusted instruments
+must reflect actual documented subtraction. ATLAS c/o bands contribute their
+own trends and brightness; they are not substituted for g/r/i/z colours.
 
-Thus bluer colours and slower established rises score more highly. Brightness is
-a cut and a tie-breaker, not an extra score. Optional E+A and EP bonuses start at
-zero; enabling a bonus is an explicit configuration change. Merit stays in [0,1].
+Bluer supported colours and slower established positive rises rank first.
+Missing/flat trend information receives a neutral score, with review flags.
+The colour score uses the strongest supported blue pair, reflecting the OR
+selection rule. The base merit is 0.5 colour score + 0.5 rise score, with a
+0.03 supplied E+A-match bonus and up to 0.05 for an actually supplied ML TDE
+probability. Merit is bounded to [0,1]. ML model names/versions are saved;
+probabilities from different models are not averaged or described as calibrated
+TDE probabilities.
 
-## How histories are combined
+## What the output files mean
 
-1. Discover through Lasair LSST and ZTF, and recent public TNS reports.
-2. Find counterparts with batched sky-position queries. Require an unambiguous
-   match within 0.7 arcsec. Cross-survey native IDs are never equated. Neighbour
-   chains, multiple matches in one survey, and conflicting TNS names are held.
-3. Merge the accepted LSST, ZTF and TNS histories. Preserve survey, filter,
-   reference, native source, units, measurement identity and quality flags.
-   Convert LSST nJy to microJy and TAI epochs to UTC. Retain negative subtraction
-   fluxes and upper limits without treating them as positive detections. Prefer
-   native measurements to copied TNS reports of the same exposure.
-4. Compute time bins, colours and the recent rise **after** this merge. Within
-   each survey/filter/reference/native series, split recent bins chronologically
-   into disjoint earlier/later halves and compare inverse-variance flux means.
-   Their difference must exceed twice its propagated measurement uncertainty.
-   A significant decline between the latest two bins overrides an older rise.
-   Conflicting independently supported band trends are held. One-point series
-   cannot establish a rise, and old rises cannot substitute for recent evidence.
-5. Apply the cuts and rank. If earlier ATLAS results are ready, merge them and
-   recompute the same features. Newly queued jobs are checked once, without a
-   polling loop. The requested top 3 are defined before new ATLAS results arrive.
+Each run writes a new Utah-time timestamped directory. Open CSVs in Excel.
 
-These are provisional screening rules, not SDSS requirements or a calibrated
-TDE probability. A time-ordered comparison can include a plateau or noisy last
-pair; `latest_pair_change_not_significant` flags that ambiguity for review. A
-two-bin recent comparison is vulnerable to an outlier and needs image/LC review.
+| File | Contents |
+| --- | --- |
+| `ranked_candidates.csv` | First 30 **provisional** candidates, including cases needing ATLAS or missing features. |
+| `provisional_candidates.csv` | All candidates retained by the scientific screening, with rank and review flags. |
+| `observing_candidates.csv` | Up to 30 retained candidates with a confirmed recent detection ≤21 mag. |
+| `*_targets.csv` | The observing candidates in the documented TRIGGER target schema. |
+| `candidate_audit.csv` | Every candidate, including precise scientific rejection and separate observing-brightness reasons. |
+| `atlas_status.csv` | Submitted, pending, collected, unavailable or failed ATLAS status. |
+| `atlas_enriched_candidates.csv` | Retained candidates for which ATLAS photometry was collected. |
+| `combined_photometry.csv`, `nightly_bins.csv` | Raw merged measurements and 0.5-day flux bins. |
+| `colour_measurements.csv`, `trend_series.csv` | Colour pairs and per-series temporal/rate measurements. |
+| `ml_probabilities.csv`, `ml_status.csv` | Model/class probabilities and lookup status; missing ML is retained. |
+| `history_status.csv`, `tns_reports.csv` | History-fetch coverage and all TNS report/calibration decisions. |
+| `validation.json`, `config_used.yaml` | Counts, source problems, format checks, applied settings and file paths. |
 
-The brightening decision is independent of rate-fit quality. The magnitude fit
-uses each band's own slope/curvature; no common colour evolution is assumed.
-`rate_fit_order: 2` permits a quadratic only with at least `min_quadratic_bins: 5`
-recent bins. Sparse series use a line. Two-bin rates propagate the photometric
-errors but have no residual degrees of freedom and are explicitly flagged.
-`max_reduced_chi2: 25` is now a **warning threshold**, not a selection veto.
-Fit errors are enlarged by sqrt(max(1, reduced chi-square)) when available.
+`selected` means retained provisionally. `observing_eligible` additionally
+requires the final brightness check. **Not assessed is not a failed measured
+colour/rise cut.** The final target list can be empty while useful provisional
+candidates await data; both counts are explicitly logged.
 
-`rise_rate` is the fitted **interval-average** brightening in mag/day, from the
-best-supported rising series (most bins, then longest span, then smallest error).
-`instantaneous_rise_rate` is its endpoint derivative and can differ substantially
-for a quadratic. `rise_rate_series` identifies the reported band. All band rates
-and fit windows are saved in `trend_series.csv`; any supported rising-band
-interval-average rate above **0.4 mag/day** fails the ceiling. A good rise test
-does not make a poor polynomial rate precise: inspect `fit_flags`, `review_flags`
-and the photometry before treating it as a reliable rate or classification.
+## Live use on Utah
 
-Only same-survey near-time pairs are used for colours, with no conversion of
-Rubin filters into ZTF filters. Colours still use the available 14-day history;
-`colour_measurements_not_current` flags colours older than the 3-day current-
-detection threshold. This is a review flag rather than a new colour-age cut.
-
-Unfetched or failed histories are labelled **not assessed**, rather than
-being recorded as measured failures of the colour/rise cuts. They remain in
-`candidate_audit.csv`. `validation.json` contains separate assessment counts.
-
-## Reprocess your saved real observations first
-
-This is an offline **replay of real data**, not synthetic demo mode. It reuses
-the original UTC cutoff, inherited source issues, and saved classification
-information; it does not refresh TNS classifications, make API requests, or
-submit ATLAS jobs. Replay output is always draft-only and cannot be published.
-
-From your existing Utah repository:
+Your environment and credentials are already installed. See
+[UTAH_SETUP.md](UTAH_SETUP.md) for exact commands and one-time setup references.
+From the existing checkout, submit **one** job:
 
 ```bash
-source .venv/bin/activate
-python selector.py --mode replay \
-  --replay-run 20261209T063837_497849-0700 \
+sbatch slurm_live.sbatch
+```
+
+Read the log using the new job ID returned by `sbatch`, not an earlier ID.
+Do not immediately submit a second copy. A foreground `tail -f` remains open
+after the job ends; Ctrl+C stops the viewer without cancelling Slurm.
+
+ATLAS is asynchronous. After the first job finishes, collect queued results
+using its output folder, without repeating Lasair/TNS/ML requests or submitting
+new ATLAS jobs:
+
+```bash
+TDE_REFRESH_RUN=YOUR_RUN_FOLDER sbatch slurm_live.sbatch
+```
+
+The wrapper reads `TDE_REFRESH_RUN`. This refresh creates a new output directory,
+keeps the old outputs, merges any ready ATLAS results and reranks. A still-pending
+job remains pending. To increase the next live run's requested candidates to 30,
+change `atlas.top_n` in `config.yaml` after reviewing this test.
+
+For a network-free comparison of an old run:
+
+```bash
+python selector.py --mode replay --replay-run YOUR_RUN_FOLDER \
   --output-root replay_tests --cache-dir replay_cache
 ```
 
-The original run directory must contain `candidate_audit.csv`,
-`combined_photometry.csv`, `validation.json`, and its metadata YAML. If the
-metadata is unavailable, pass the original UTC `--as-of` explicitly. A missing
-original validation file is recorded as unverified source coverage. Inspect
-`ranked_candidates.csv`, `trend_series.csv` and the target CSV in the new run.
-Exit code 3 means saved outputs have incomplete/unverified input coverage.
-It does not mean the export failed. Daily automation comes after reviewing
-the replay and another one-off live run.
+Replay reuses the original cutoff; it is not a search up to now. A normal live
+Slurm invocation defaults to the current time. `--as-of` can set an explicit UTC
+cutoff. `--mode demo` is explicitly synthetic; live is the CLI default.
 
-TNS is a reporting service, not a uniform survey. All returned reports are saved.
-An AB magnitude or physical flux is eligible for the transient fits only when its
-host subtraction is documented by the report, or the instrument is explicitly
-listed in `tns.trusted_difference_instruments`. Unknown/total photometry, Vega
-magnitudes, unsupported filters, upper-limit-only reports, and missing errors
-remain in the audit with a reason. The default trust list is empty. This avoids
-guessing the flux type of the supplied TNS/GOTO and other heterogeneous reports.
+## API limits and coverage
 
-## Live test
+The default fetch cap is 60 seed objects per run. Requests are shared across
+surveys in rotation, rather than assigned to the 60 brightest ZTF summaries.
+Previously unattempted objects get a turn on subsequent runs. Cached histories
+are reused beyond this cap without an HTTP request; a new broker alert prompts
+refresh. Successful histories survive an hourly rate-limit wait, and completed
+query pages are not discarded if a later page fails. Deferred objects stay
+provisional. TNS requests follow quota headers and a short minimum interval;
+long quota waits are deferred rather than occupying the whole Slurm job.
 
-The credentials file is supplied separately and never committed. See
-[UTAH_SETUP.md](UTAH_SETUP.md) for its location and transfer commands.
+Caps, provider outages and shared-token use still limit coverage. A small
+shortlist is not a complete survey result. `validation.json` records these
+limits. Exit **3** means outputs were saved with incomplete source coverage;
+Slurm records that as FAILED even though files exist. Exit 1 indicates an
+execution error; `failure.json` provides the redacted error. Neither status
+should be diagnosed from the target count alone.
 
-```bash
-python selector.py --mode live --env-file ~/TDE_private/credentials.env
-```
+## Context catalogues and Collector status
 
-Required variables are shown, with empty values, in `.env.example`. Separate
-Lasair tokens are used for LSST and ZTF. TNS object photometry requires a bot ID,
-name and API key. Public TNS snapshots use your full name. ATLAS uses the existing
-`ATLAS_TOKEN`; this selector never asks for a password interactively.
+The supplied E+A table has 1,683 entries and is position-matched within 2 arcsec.
+The supplied known-TDE CSV contains **one reference object, AT2019ehz**, and is
+position-matched within 1 arcsec. Available matched TNS TDE classifications are
+also tagged. This is **not a complete known-TDE catalogue**. The supplied ML
+E+A and DESI AGN CSVs are header-only; the EP notice file is empty. No missing
+catalogue or notice file is represented as a completed external crossmatch.
 
-Live mode requests ATLAS forced photometry for the highest three passing targets
-when the token is present. For a read-only connectivity/selection test:
+Tests write `*_draft.yaml`, not an active Collector marker. The BOSS IR policy
+and first ingestion still need programme validation. `--publish` can write
+`*_meta.yaml` only for a current live run with complete source/schema/config
+checks. Daily scheduling and Confluence registration are not enabled by this
+update. Schema checks alone do not establish successful SDSS ingestion.
 
-```bash
-python selector.py --mode live --env-file ~/TDE_private/credentials.env --no-atlas
-```
-
-TNS catalogue updates use the available full snapshot, daily deltas to bridge
-any missing days, and every completed hourly delta for the current UTC day.
-Official file timestamps are validated; missing deltas are recorded as
-incomplete coverage. An empty delta with a valid timestamp still covers its
-interval. This avoids omitting intervening discoveries or classifications when
-the full snapshot lags.
-
-Requests have timeouts, a per-run budget and a persistent local hourly ledger.
-On a rate limit the script saves what it has and exits; it does not wait an hour.
-The ledger cannot account for other software using the same token. The runtime
-budget is checked between requests, so an in-flight timeout may extend it. Use
-the central runner's timeout as the final wall-clock limit.
-
-ATLAS jobs persist in `cache/atlas_jobs.json`. They are checked once per run and
-reused across runs. A submission with an uncertain outcome is not retried blindly.
-Pending ATLAS data are optional and do not block the initial LSST/ZTF/TNS ranking.
-Keep the cache between runs; do not upload it to GitHub. A local `flock` prevents
-overlapping runs from this selector using the same cache.
-
-## Outputs and the supplied SDSS specification
-
-Each run writes a timestamped directory. Outputs include:
-
-| File | Purpose |
-| --- | --- |
-| `ranked_candidates.csv` | Top 30 or fewer; rank, merit, measured rates, colour evidence and source context |
-| `candidate_audit.csv` | All considered candidates, including exclusion reasons and unsupported histories |
-| `combined_photometry.csv` | Combined measurements and their provenance |
-| `nightly_bins.csv`, `colour_measurements.csv` | Inputs used to derive the features |
-| `tns_reports.csv` | TNS reports with eligibility/exclusion flags |
-| `atlas_status.csv`, `history_status.csv` | Queued/deferred/failed/collected work |
-| `trig_tde_sara_<timestamp>_targets.csv` | TRIGGER target columns and optional magnitude triples |
-| `trig_tde_sara_<timestamp>_draft.yaml` | Exact documented run keys, plus prototype diagnostics |
-| `validation.json`, `config_used.yaml`, `run.log` | Validation, reproducibility and failures |
-
-The target CSV includes `sel_objid`, `ra`, `dec`, `merit`, `cadence`, `n_exposures`,
-`dark_only`, `opt_brightness`, `ir_brightness`, `fiber_type`, `observe_from` and
-`observe_until`. Optional magnitudes use `sel_mag_<survey_band>`,
-`sel_mag_err_<survey_band>` and `sel_mag_mjd_<survey_band>`, with bandpass metadata.
-CSV numeric precision preserves ICRS coordinates and decimal UTC MJDs; binary
-float32 storage is not imposed on MJD timestamps.
-
-Metadata uses the SDSS-VI example's actual keys under `selector_run`:
-`selector`, `repo`, `tag`, `time_started`, `time_datafile`, `chpc_username`, `mode`,
-`datafile`, plus `cmd` and `logfile`. Times include the **America/Denver** UTC
-offset. Data and logfile paths are relative to the metadata file, as permitted
-by the specification. Target CSV is complete before any Collector marker appears.
-
-The mode is **singular**: each run is a full current shortlist; previously active
-objects can reappear. This is distinct from a cumulative stream of changes.
-
-Prototype observing settings are `dark_1x4`, four 15-minute exposures, dark sky,
-BOSS, and a two-day MJD window. Optical brightness uses B below 13, I from 13
-through below 16, F from 16 upward; this resolves the equality boundaries left
-open in the supplied guidelines. IR class **F is an explicit test placeholder**,
-not an inferred IR measurement. `ir_policy_confirmed: false` keeps it a draft.
-Confirm the required BOSS IR policy with the team and supply the actual repo URL.
-
-`--publish` changes the suffix to `_meta.yaml` only for a live run with complete
-input coverage, valid target columns, a real configured repository URL, and a
-confirmed IR policy. Otherwise the draft and diagnostics are retained and the
-command returns a nonzero status. This local check is not a Collector integration
-test or an observation submission. The default draft suffix is outside the
-recommended Collector `*_meta.yaml` matching pattern.
-
-Exit statuses: 0 completed; 1 failed; 2 requested publication was incomplete;
-3 results saved with incomplete source coverage. An empty **complete** singular
-run is permitted and means the selector currently proposes no targets.
-
-## E+A, AGN and Einstein Probe context
-
-These checks are functions in the same `selector.py`. The supplied spectroscopic
-E+A table is included with its existing provenance columns. Matches use sky
-coordinates with a configurable 2-arcsec radius. The supplied ML E+A and AGN
-templates contain no rows. AGN catalogue checking is off until a populated file
-is configured; Sherlock/TNS AGN exclusions remain active.
-
-The supplied EP notice file is empty, so the correct state is `no_notice_data`.
-Populate the JSONL file with the existing workflow's WXT/FXT notices to enable
-space/time association. It supports circular/elliptical `ra_dec_error` in degrees,
-trigger time, retractions and test-notice filtering. A positional/time association
-is a possible counterpart, not a confirmation. There is no automatic GCN consumer
-in this basic version.
-
-## Daily execution
-
-This repository provides **one command to run once**. It contains no self-running
-scheduler or GitHub Actions schedule. Utah's central runner should invoke
-`run_utah.sh`. The supplied slides and tables do not establish that the runner
-is already active, the service account it uses, or its authoritative timezone.
-Confirm those with the team before adding any independent scheduling.
-
-See [UTAH_SETUP.md](UTAH_SETUP.md) for the exact deployment sequence and the
-proposed Collector registration stanza. That stanza is for the Collector owner
-to review; it does not modify the Collector's repository.
-
-## Validation
-
-```bash
-python -m pip install -r requirements-test.txt
-python -m pytest -q
-```
-
-Tests cover false rises from filter switches or reference changes, joint fit
-recovery, negative flux, time/flux units, TNS calibration, duplicate measurements,
-RA wrap, ambiguous associations, the 0.4 rise cut, top-30 export/schema, empty
-snapshots, incomplete-run publication, and ATLAS top-3 request reuse. See
-`VALIDATION.md` for the actual checks performed on this release.
-
-Source interfaces were checked against the provided project and these primary
-references; external endpoints still need testing from Utah:
-
-- [Lasair REST API](https://lasair-lsst.readthedocs.io/en/main/core_functions/rest-api.html)
-- [Lasair light-curve units](https://lasair.readthedocs.io/en/main/concepts/lightcurve.html)
-- [TNS APIs](https://www.wis-tns.org/content/tns-getting-started)
-- [ATLAS forced photometry](https://fallingstar-data.com/forcedphot/)
-
-The TRIGGER requirements are based on the user-supplied SDSS-VI draft dated
-23 November 2026. A final live Collector ingest remains a team integration step.
+Technical references: [ALeRCE client](https://github.com/alercebroker/alerce_client),
+[ALeRCE API documentation](https://alerce.readthedocs.io/en/latest/apis.html),
+[Lasair API](https://lasair-lsst.readthedocs.io/en/main/core_functions/rest-api.html),
+and [TNS getting started](https://www.wis-tns.org/content/tns-getting-started).

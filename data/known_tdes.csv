@@ -1,0 +1,2 @@
+object_key,tns_name,ra,dec,ztf_id,lsst_id,redshift,peak_mjd,episode_start_mjd,catalogue,sample_type,source
+AT2019ehz,2019ehz,212.424525,55.491102777777776,ZTF19aarioci,,0.074,58616.0,,known_tdes,known TDE,User supplied sample; peak_mjd retained from supplied targets.csv

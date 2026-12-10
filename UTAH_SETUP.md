@@ -1,48 +1,138 @@
-# GitHub and Utah setup
+# Utah commands for Sara's selector
 
-Sara's existing repository is https://github.com/SaraFaris452/trig_tde_sara_v1
-and its Utah checkout is `selectors/u6080952/trig_tde_sara` below `DUE_ROOT`.
-For the v0.2.0 update, follow [UPDATE_v0.2.0.md](UPDATE_v0.2.0.md): replace the
-existing files, pull the update, replay the saved real observations, then review
-another one-off live run. Daily scheduling and Collector registration remain
-the next deployment steps. The bootstrap instructions below are reference for
-a fresh checkout. Check name availability when registering `trig_tde_sara`.
+Version 0.3.0, 10 December 2026. **Your clone, environment and private credentials
+already exist. Do not repeat the initial setup for each run.**
 
-## 1. Check the project on your Mac
+## Update the existing checkout
 
-Extract the ZIP and enter the extracted project folder. Install and run the demo
-as shown in `README.md`. Review `config.yaml`, especially the colour/rise cuts,
-TNS membership, sky range and provisional observing values.
-
-The default searches the full sky as in the manual notebook. To restore the
-automated configuration's northern restriction, set `cuts.dec_min: 0.0`.
-
-## 2. Initial repository creation (reference)
-
-Create an **empty** repository in your own GitHub account. Replace the example
-address below with its real URL. From the extracted project folder on your Mac:
+After the reviewed files have actually been committed to GitHub:
 
 ```bash
-git init -b main
-git add selector.py config.yaml requirements.txt requirements-test.txt README.md UTAH_SETUP.md VALIDATION.md run_utah.sh .gitignore .env.example tests data examples
-git commit -m "Add basic TRIGGER TDE selector prototype"
-git remote add origin https://github.com/YOUR_USERNAME/YOUR_REPOSITORY.git
-git push -u origin main
+cd /uufs/chpc.utah.edu/common/home/sdss10/sdss6work/due/selectors/u6080952/trig_tde_sara
+git status --short
+git pull --ff-only
 ```
 
-GitHub may ask you to authenticate. Do that on your Mac using your normal GitHub
-access. The real `credentials.env`, caches and live results are not part of this
-file list. There is no imposed public software license: choose one before an
-open-source release if desired.
+If Git reports local changes or conflicts, preserve them and inspect the message;
+do not use a hard reset or delete the cache. The update does not change Python
+dependencies. The existing `slurm_live.sbatch` continues to call `run_utah.sh`.
+An activated virtual environment does not prevent `git pull`; `deactivate` is
+optional.
 
-After creating the repository, put its real URL into `selector.repo` in
-`config.yaml`, commit the edit and push it. Tag a reviewed release and set
-`selector.tag` to that version. Until then, `0.2.0` labels this prototype and the
-run metadata also contains the source SHA-256.
+Check the actual settings without printing credentials:
 
-## 3. Make a private credentials directory on Utah
+```bash
+.venv/bin/python -c 'import selector as s; c=s.read_config("config.yaml"); print(s.VERSION); print("days",c["discovery"]["lookback_days"],"discovery mag",c["discovery"]["mag_limit"],"observing mag",c["cuts"]["mag_limit"],"ATLAS top",c["atlas"]["top_n"])'
+```
 
-In your **existing Utah SSH terminal**:
+Expected: `0.3.0`, days 30, discovery mag 23, observing mag 21, ATLAS top 10.
+
+## Submit one live test
+
+From the project directory on Utah:
+
+```bash
+sbatch slurm_live.sbatch
+```
+
+Record the **new job ID** from `Submitted batch job ...`, then replace
+`NEW_JOB_ID` in these commands:
+
+```bash
+squeue -M notchpeak -j NEW_JOB_ID
+tail -n 80 slurm-trig_tde_sara-NEW_JOB_ID.out
+tail -f slurm-trig_tde_sara-NEW_JOB_ID.out
+```
+
+`PD` means pending; `R` means running. `tail -f` displays new messages when they
+are written. Ctrl+C stops only that viewer. Once the job leaves `squeue`:
+
+```bash
+sacct -M notchpeak -j NEW_JOB_ID --format=JobID,State,ExitCode,Elapsed
+```
+
+The log reports **provisional candidates and observing targets separately**, and
+gives the new output folder. Inspect that folder's `validation.json`,
+`ranked_candidates.csv`, `observing_candidates.csv`, `candidate_audit.csv` and
+`atlas_status.csv`. Exit 3 means partial source coverage with saved outputs;
+read the warnings before deciding whether to rerun.
+
+There is no daily schedule in this submission. Do not submit another job while
+one is running, and avoid notebooks sharing the API credentials during the test.
+
+## Collect ATLAS after the first run
+
+Use the actual new folder printed by the first job. For example, with a shell
+variable set to that folder name:
+
+```bash
+tde_run=YOUR_NEW_RUN_FOLDER
+TDE_REFRESH_RUN="$tde_run" sbatch slurm_live.sbatch
+```
+
+This uses the updated `run_utah.sh`; your existing batch file already exports
+ALL environment variables. It checks pending ATLAS tasks once, merges ready
+results and writes a new output folder. It makes **no new Lasair, TNS or ML
+requests and no new ATLAS submissions**. Results may still be pending.
+
+## Download results to your Mac
+
+In a **separate local Mac Terminal**, replace `YOUR_NEW_RUN_FOLDER` with the
+folder printed in the log:
+
+```bash
+scp -r u6080952@granite1.chpc.utah.edu:/uufs/chpc.utah.edu/common/home/sdss10/sdss6work/due/selectors/u6080952/trig_tde_sara/YOUR_NEW_RUN_FOLDER ~/Downloads/
+```
+
+Open the downloaded folder and its CSVs in Excel. Start with
+`ranked_candidates.csv` for the first 30 provisional candidates and
+`observing_candidates.csv` for candidates satisfying final brightness. The
+`*_targets.csv` file contains only the TRIGGER observing columns. Keep the old
+run folders for comparisons.
+
+## Initial setup reference — already completed
+
+Connect from your Mac:
+
+```bash
+ssh u6080952@granite1.chpc.utah.edu
+```
+
+Use the university password and the offered Duo method at the terminal prompts.
+Do not record the password in documentation. The CHPC profile page is
+https://portal.chpc.utah.edu/users/profile ; follow university instructions for
+account/password recovery.
+
+If a new shell exposes only the old Modules system, initialize the installed
+Lmod version used successfully in this session:
+
+```bash
+tde_lmod_root=/uufs/chpc.utah.edu/sys/installdir/lmod/9.4.2-r8
+for tde_init in "$tde_lmod_root/init/bash" "$tde_lmod_root/lmod/init/bash" "$tde_lmod_root/lmod/lmod/init/bash"; do
+    if [ -r "$tde_init" ]; then
+        source "$tde_init"
+        break
+    fi
+done
+module load python/3.12.4
+module load uv
+```
+
+Only when creating a fresh environment:
+
+```bash
+uv venv --python 3.12.4 .venv
+uv pip install --python .venv/bin/python -r requirements.txt --link-mode=copy
+source .venv/bin/activate
+```
+
+`uv venv` is the command; the directory is `.venv`. For later interactive
+sessions, load the Python module and activate the existing environment. Slurm's
+existing batch script loads Python and the wrapper uses `.venv/bin/python`
+directly; it does not need an interactively activated shell.
+
+Credentials stay at `~/TDE_private/credentials.env`, outside GitHub and the
+shared project. Initial creation on Utah:
 
 ```bash
 umask 077
@@ -50,138 +140,29 @@ mkdir -p ~/TDE_private
 chmod 700 ~/TDE_private
 ```
 
-## 4. Copy credentials from your Mac
-
-Open a **separate local Mac Terminal tab**, not the SSH session. Replace:
-
-- `/FULL/PATH/TO/credentials.env` with the file's real location on your Mac.
-- `UTAH_HOST` with the exact hostname or SSH alias you already use to log in.
-  The short prompt name `granite1` does not establish the full SSH hostname.
+Initial transfer in a **local Mac Terminal** (not the SSH terminal):
 
 ```bash
-scp "/FULL/PATH/TO/credentials.env" u6080952@UTAH_HOST:TDE_private/credentials.env
+tde_creds_path="$(osascript -e 'POSIX path of (choose file with prompt "Select credentials.env")')"
+scp "$tde_creds_path" u6080952@granite1.chpc.utah.edu:TDE_private/credentials.env
 ```
 
-Then, in the **Utah SSH terminal**:
+Then on Utah:
 
 ```bash
 chmod 600 ~/TDE_private/credentials.env
 ls -l ~/TDE_private/credentials.env
 ```
 
-The file should be owned by `u6080952` and have permissions `-rw-------`.
-No need to print its contents. The selector reads it with `python-dotenv`.
+The real keys are loaded using `python-dotenv`. Expected environment variable
+names include `LASAIR_LSST_TOKEN`, `LASAIR_ZTF_TOKEN`, `TNS_API_KEY`, `TNS_BOT_ID`,
+`TNS_BOT_NAME`, `TNS_USER_NAME` and `ATLAS_TOKEN`; values must not be committed.
 
-The credentials are outside both the Git repository and the shared selector
-output directory. If the central runner uses an account other than yours, the
-team needs to arrange its supported secret-loading method. Keeping the file
-private means another account cannot simply read it; do not resolve that by
-making the file group-readable or putting tokens in a shell command.
+## Later steps
 
-## 5. Clone the repository onto Utah
-
-In your **Utah SSH terminal**, using the real repository URL:
-
-```bash
-cd /uufs/chpc.utah.edu/common/home/sdss10/sdss6work/due/selectors/u6080952/
-git clone https://github.com/YOUR_USERNAME/YOUR_REPOSITORY.git trig_tde_sara
-cd trig_tde_sara
-python3 --version
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-python selector.py --mode demo
-```
-
-Use a team-approved Python 3.10+ module/environment if Utah's `python3` is older
-or virtual environments are unavailable. This guide does not guess an SDSS module
-name. A public HTTPS repository normally clones without GitHub authentication;
-a private repository needs a separately authorized GitHub access method on Utah.
-
-## 6. Test one live run
-
-Still on Utah, from the repository folder:
-
-```bash
-python selector.py --mode live --env-file ~/TDE_private/credentials.env --no-atlas
-```
-
-Review `validation.json`, `candidate_audit.csv` and `ranked_candidates.csv` in the
-new timestamped `outputs/` directory. No candidates is a legitimate result if
-none pass the measured cuts. Input failures, truncation and rate limits are
-reported separately from a complete zero-target result.
-
-When ready to include the authorized top-three ATLAS requests:
-
-```bash
-python selector.py --mode live --env-file ~/TDE_private/credentials.env
-```
-
-ATLAS collection is asynchronous. A job may only appear in a later run; the
-script does not wait for its queue to finish and does not submit all 30 targets.
-
-## 7. Give the central runner one command
-
-Load the team-provided `sdss/tree` environment if available. The documentation
-says that `DUE_ROOT` is defined in its `sdss6` branch. For a manual test with the
-currently assigned path, you can set it explicitly:
-
-```bash
-export DUE_ROOT=/uufs/chpc.utah.edu/common/home/sdss10/sdss6work/due
-bash run_utah.sh --no-atlas
-```
-
-This writes timestamped draft outputs below:
-
-```text
-${DUE_ROOT}/selectors/u6080952/trig_tde_sara/<timestamp>/
-```
-
-The command for the central scheduler is the full absolute path to this
-repository's wrapper, invoked with `bash`, under the agreed execution account.
-The wrapper uses the repository's `.venv/bin/python`, an absolute config path,
-and a persistent cache, so it does not depend on the scheduler's working directory
-or an interactively activated environment. `TDE_PYTHON` and `TDE_ENV_FILE` can
-override the interpreter and private credentials path.
-
-The repository provides **run-once execution**, not daily scheduling. The material
-provided does not confirm whether the central scheduler is already active.
-Ask the team to confirm the registered command, execution account, environment,
-wall-clock timeout, and exact timezone. The mentioned 11:00 EST and examples using
-Utah/MST are different schedules. Do not add a second cron job before this is
-resolved.
-
-## 8. Collector registration and first ingestion
-
-The Collector owner maintains `trigger_program_summary.yml` in The Broom repo.
-Give them the actual repository URL, the proposed selector name, owner/UID,
-singular mode, output directory and metadata filename pattern. A proposed stanza
-for review is in `examples/collector_stanza.yaml`.
-
-Before enabling real Collector metadata, complete the repository URL, release tag
-and the programme's IR brightness policy for BOSS. The prototype's IR class `F`
-is a required-field example; it is not an IR measurement. Class weights,
-cross-selector ranking knobs, carton choice and cadence availability are team
-integration settings, not invented by this prototype.
-
-When those values are configured and source/schema checks pass:
-
-```bash
-bash run_utah.sh --publish
-```
-
-Only then can the run write `*_meta.yaml` instead of `*_draft.yaml`. A local
-publication check is not proof that the live Collector has ingested it; have the
-team verify the first ingestion and coordinate-based cross-matching.
-
-## Later updates
-
-After reviewing and pushing a change from your Mac, update the clean Utah checkout:
-
-```bash
-git pull --ff-only
-```
-
-Keep the persistent cache and the separate credentials file. Reinstall requirements
-when dependency versions change. Avoid changing tracked configuration independently
-on both machines; commit reviewed public settings through GitHub.
+After inspecting this live test and its light curves, configure one daily
+schedule at **11:00 Utah local time (America/Denver)**. Verify the Slurm
+controller's timezone and the existing team scheduler before adding recurrence.
+Then register the tested selector in the implementation table with its actual
+repository, output path, status and search description. This update enables
+neither scheduling nor Collector publication automatically.
