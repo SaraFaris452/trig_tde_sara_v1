@@ -1,6 +1,6 @@
 # Utah commands for Sara's selector
 
-Version 0.3.0, 10 December 2026. **Your clone, environment and private credentials
+Version 0.4.0, 10 December 2026. **Your clone, environment and private credentials
 already exist. Do not repeat the initial setup for each run.**
 
 ## Update the existing checkout
@@ -25,7 +25,7 @@ Check the actual settings without printing credentials:
 .venv/bin/python -c 'import selector as s; c=s.read_config("config.yaml"); print(s.VERSION); print("days",c["discovery"]["lookback_days"],"discovery mag",c["discovery"]["mag_limit"],"observing mag",c["cuts"]["mag_limit"],"ATLAS top",c["atlas"]["top_n"])'
 ```
 
-Expected: `0.3.0`, days 30, discovery mag 23, observing mag 21, ATLAS top 10.
+Expected: `0.4.0`, days 30, discovery mag 23, observing mag 21, ATLAS top 10.
 
 ## Submit one live test
 
@@ -72,8 +72,10 @@ TDE_REFRESH_RUN="$tde_run" sbatch slurm_live.sbatch
 
 This uses the updated `run_utah.sh`; your existing batch file already exports
 ALL environment variables. It checks pending ATLAS tasks once, merges ready
-results and writes a new output folder. It makes **no new Lasair, TNS or ML
-requests and no new ATLAS submissions**. Results may still be pending.
+results and writes a new output folder. It makes **no new Lasair/TNS requests
+or ATLAS submissions**. It may check ML for replacements entering the final
+shortlist. Results may still be pending. The full candidate pool is reranked,
+not just the ten ATLAS request objects.
 
 ## Download results to your Mac
 
@@ -85,8 +87,9 @@ scp -r u6080952@granite1.chpc.utah.edu:/uufs/chpc.utah.edu/common/home/sdss10/sd
 ```
 
 Open the downloaded folder and its CSVs in Excel. Start with
-`ranked_candidates.csv` for the first 30 provisional candidates and
-`observing_candidates.csv` for candidates satisfying final brightness. The
+`ranked_candidates.csv` for the final top 30 candidates satisfying brightness
+and screening. `provisional_candidates.csv` preserves the rest, and
+`pre_atlas_ranked_candidates.csv` records the earlier provisional ranking. The
 `*_targets.csv` file contains only the TRIGGER observing columns. Keep the old
 run folders for comparisons.
 

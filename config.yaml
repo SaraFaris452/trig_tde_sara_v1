@@ -1,10 +1,10 @@
-# Live settings: discovery <=23, observing <=21, ATLAS top 10. Missing features stay provisional.
+# TNS only; initial m<=23, final m<=21. Blue/rising priority; flat/mild-red kept; ATLAS top 10.
 selector:
   name: trig_tde_sara
   owner: Sara Faris
   chpc_username: u6080952
   repo: https://github.com/SaraFaris452/trig_tde_sara_v1
-  tag: 0.3.0
+  tag: 0.4.0
   mode: singular
 discovery:
   lookback_days: 30.0
@@ -12,15 +12,16 @@ discovery:
   surveys:
   - LSST
   - ZTF
-  max_query_rows: 5000
-  page_size: 500
-  max_history_targets: 60
+  max_query_rows: 10000
+  page_size: 1000
+  max_history_targets: 1000
   tns_mode: reported
   tns_seeds: true
   max_tns_seeds: 30
   tns_staged_file: null
   crossmatch_radius_arcsec: 0.7
   mag_limit: 23.0
+  history_batch_size: 10
 cuts:
   mag_limit: 21.0
   nuclear_radius_arcsec: 1.0
@@ -42,10 +43,11 @@ cuts:
     i-z: 0.2
   colour_dt_days: 1.0
   colour_sigma: 2.0
-  rise_window_days: 14.0
+  rise_window_days: 30.0
   min_rise_span_days: 0.5
   min_rise_bins: 2
   trend_sigma: 2.0
+  possible_rise_sigma: 1.0
   max_rise_rate: 0.4
   max_reduced_chi2: 25.0
   bin_days: 0.5
@@ -60,6 +62,11 @@ cuts:
   dec_max: 90.0
   fade_sigma: 3.0
   rate_sigma: 2.0
+  red_limits:
+    g-r: 0.6
+    r-i: 0.5
+    i-z: 0.5
+  max_colour_error: 0.25
 ranking:
   top_n: 30
   colour_weight: 0.5
@@ -69,6 +76,9 @@ ranking:
   ea_bonus: 0.03
   ep_bonus: 0.0
   tde_bonus: 0.05
+  order: blue_rising_first
+  long_rise_bonus: 0.03
+  long_rise_min_days: 15.0
 context:
   ea_file: data/ea_spectroscopic.csv
   ea_radius_arcsec: 2.0
@@ -83,6 +93,7 @@ tns:
   band_map: {}
   cache_hours: 24.0
   min_request_interval_seconds: 3.0
+  max_new_objects: 30
 atlas:
   enabled: true
   top_n: 10
@@ -104,11 +115,11 @@ runtime:
   hourly_budget: 85
   request_budget: 80
   timeout_seconds: 30
-  max_runtime_seconds: 900
+  max_runtime_seconds: 1050.0
   history_cache_hours: 168.0
 ml:
   enabled: true
-  max_targets: 60
+  max_targets: 240
   cache_hours: 24.0
   contaminant_probability: 0.5
   contaminant_classes:
@@ -139,3 +150,13 @@ ml:
   - ECL
   - EB
   - EW
+  max_seconds: 180.0
+alerce:
+  enabled: true
+  lookback_days: 120.0
+  cache_hours: 24.0
+  workers: 12
+  min_interval_seconds: 0.5
+  max_requests: 1200
+  max_lag_days: 1.0
+  max_seconds: 480.0

@@ -24,7 +24,9 @@ ASOF = 61383.5
 
 @pytest.fixture
 def config():
-    return deepcopy(s.DEFAULTS)
+    config = deepcopy(s.DEFAULTS)
+    config["alerce"]["enabled"] = False
+    return config
 
 
 def lightcurve(survey="LSST", band="g", ages=(8, 6, 4, 2, .2), rate=.04,
@@ -531,7 +533,7 @@ def test_one_compatible_blue_colour_wins_over_other_red_colours(config):
     review, top, _, colours = s.evaluate(named_target(), data, config, ASOF)
     assert len(top) == 1
     assert colours.set_index("pair").loc["r-i", "colour"] > .8
-    assert review.colour_state.iloc[0] == "blue_compatible"
+    assert review.colour_state.iloc[0] == "measured_blue"
 
 
 def test_colour_uncertainty_is_allowed_and_clear_red_is_rejected(config):
@@ -619,11 +621,11 @@ def test_tns_classified_sn_is_excluded_even_when_ml_sn_predictions_are_allowed(c
 
 
 def test_tde_bonus_only_exists_if_a_model_actually_supplies_tde_probability(config):
-    base = s.evaluate(named_target(), lightcurve(), config, ASOF)[0].merit.iloc[0]
+    base = s.evaluate(named_target(), lightcurve(), config, ASOF)[0].combined_score.iloc[0]
     probability = json.dumps([dict(classifier_name="new_model", classifier_version="v2", class_name="TDE", probability=.8)])
     review, _, _, _ = s.evaluate(named_target(ml_probabilities=probability), lightcurve(), config, ASOF)
     assert review.ml_tde_class_available.iloc[0]
-    assert review.merit.iloc[0] == pytest.approx(base + config["ranking"]["tde_bonus"] * .8)
+    assert review.combined_score.iloc[0] == pytest.approx(base + config["ranking"]["tde_bonus"] * .8)
 
 
 def test_nested_ml_payload_preserves_model_version_and_caches(config, tmp_path, monkeypatch):
@@ -735,7 +737,6 @@ def test_atlas_only_refresh_rescues_brightness_without_other_services(config, tm
     def forbidden(*args, **kwargs):
         pytest.fail("ATLAS-only refresh called another service")
     monkeypatch.setattr(s, "live_data", forbidden)
-    monkeypatch.setattr(s, "fetch_ml", forbidden)
     monkeypatch.setattr(s.requests, "get", forbidden)
     monkeypatch.setattr(s.requests, "post", forbidden)
     def atlas(candidates, top, runtime, as_of, submit=False, collect=True):
@@ -791,6 +792,7 @@ def test_live_retrieval_retains_successes_and_defers_only_the_limited_survey(con
             cached[self.survey] = payload
             return payload
     monkeypatch.setattr(s, "BoundedLasair", Broker)
+    monkeypatch.setattr(s, "prefetch_ztf_batches", lambda *args: True)
     runtime = s.Runtime(config, tmp_path)
     first, photometry, histories, _ = s.live_data(config, ROOT, runtime, ASOF)
     assert len(first) == 2
@@ -830,3 +832,247 @@ def test_malformed_missing_ml_is_kept_and_exportable(config, tmp_path):
     output = s.export_run(tmp_path, review, top, bins, lightcurve(), colours, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(),
                           config, s.Runtime(config, tmp_path / "cache"), datetime.now(timezone.utc), "replay", ASOF)
     assert output["targets"] == 1 and not output["target_schema_issues"]
+
+
+def test_2022ucg_real_colour_regression_is_strongly_red(config):
+    colours = [dict(survey='ZTF', pair='g-r', colour=.6935997009277344, error=.14820255325921722,
+                    limit=.3, mjd=ASOF-.69, dt=.9965),
+               dict(survey='ZTF', pair='r-i', colour=.2769012451171875, error=.1409153534941327,
+                    limit=.2, mjd=ASOF-1.66, dt=.9487)]
+    result=s.colour_evidence(colours,config,ASOF)
+    assert result['colour_rejected']
+    assert not result['measured_blue']
+    assert result['colour_state']=='red'
+
+
+def test_mildly_red_flat_source_is_kept_below_a_blue_riser(config):
+    blue=named_target(); red=named_target()
+    red['object_key']='TNS:mild_red';red['tns_name']='2026mildred';red['ra']=20.
+    rising=pd.concat([lightcurve(band='g'),lightcurve(band='r',offset=.2)])
+    flat=pd.concat([lightcurve(band='g',rate=0.,key='TNS:mild_red'),
+                    lightcurve(band='r',rate=0.,offset=-.4,key='TNS:mild_red')])
+    review,top,_,_=s.evaluate(pd.concat([blue,red],ignore_index=True),pd.concat([rising,flat]),config,ASOF)
+    assert review.selected.all()
+    assert top.object_key.iloc[0]=='TNS:example'
+    assert review.set_index('object_key').loc['TNS:mild_red','colour_state']=='uncertain'
+
+
+def test_curved_rise_is_not_selected_or_ranked_by_chi_square(config):
+    data=pd.concat([curved_lightcurve((5.5,3.,.2),error_mag=.001),
+                    curved_lightcurve((5.5,3.,.2),error_mag=.001).assign(band='r',series_id='LSST:r:a')])
+    outputs=[]
+    for threshold in [.001,1e20]:
+        config['cuts']['max_reduced_chi2']=threshold
+        review,_,_,_=s.evaluate(named_target(),data,config,ASOF)
+        outputs.append(review.iloc[0])
+    assert all(row.selected and row.trend=='rising' for row in outputs)
+    assert outputs[0].ranking_tier==outputs[1].ranking_tier==0
+    assert outputs[0].combined_score==pytest.approx(outputs[1].combined_score)
+
+
+def test_long_rise_is_a_bonus_not_a_duration_cut(config):
+    data=pd.concat([lightcurve(band='g',ages=(22.,18.,14.,10.,6.,2.,.2),rate=.03),
+                    lightcurve(band='r',ages=(22.,18.,14.,10.,6.,2.,.2),rate=.03,offset=.2)])
+    review,_,_,_=s.evaluate(named_target(),data,config,ASOF)
+    assert review.selected.iloc[0]
+    assert review.long_rise_supported.iloc[0]
+    assert review.rise_baseline_days.iloc[0]>15
+    assert review.long_rise_bonus.iloc[0]==config['ranking']['long_rise_bonus']
+    short=s.evaluate(named_target(),pd.concat([lightcurve(band='g'),lightcurve(band='r',offset=.2)]),config,ASOF)[0]
+    assert short.selected.iloc[0] and not short.long_rise_supported.iloc[0]
+
+
+def test_old_discovery_date_alone_does_not_earn_a_long_rise_bonus(config):
+    data=lightcurve(ages=(26.,22.,18.,14.,10.,6.,2.,.2),rate=0.)
+    bins=s.nightly_bins(data,config,ASOF)
+    assert not s.long_rise_evidence(bins,config,ASOF)['long_rise_supported']
+
+
+def test_atlas_top10_enrichment_keeps_other_candidates_and_top30(config):
+    candidates,phot,status,_=s.demo_data(config,ASOF)
+    before,top,_,_=s.evaluate(candidates,phot,config,ASOF,status)
+    atlas_keys=top.object_key.head(10).tolist()
+    extra=pd.concat([lightcurve('ATLAS','o',ages=(2.,.1),rate=.02,key=key) for key in atlas_keys])
+    after,ranked,_,_=s.evaluate(candidates,s.clean_photometry(pd.concat([phot,extra])),config,ASOF,status)
+    rest=set(before.loc[before.selected,'object_key'])-set(atlas_keys)
+    assert rest<=set(after.loc[after.selected,'object_key'])
+    assert len(ranked)==30
+    assert len(s.observing_top(after,config))==30
+    assert len(set(ranked.object_key)-set(atlas_keys))>=20
+
+
+def test_unprocessed_objects_are_pending_not_given_fake_measured_ranks(config):
+    review,top,_,_=s.evaluate(named_target(),s.empty_photometry(),config,ASOF)
+    assert top.selected.iloc[0]
+    assert top.rank_state.iloc[0]=='pending_history'
+    assert pd.isna(top['rank'].iloc[0])
+    assert top.merit.iloc[0]==0.
+
+
+def test_missing_ml_is_kept_but_never_requested_is_marked_pending(config):
+    data=lightcurve()
+    pending=s.evaluate(named_target(ml_status='not_requested'),data,config,ASOF)[0]
+    missing=s.evaluate(named_target(ml_status='no_classifications'),data,config,ASOF)[0]
+    assert pending.selected.iloc[0] and missing.selected.iloc[0]
+    assert not pending.observing_eligible.iloc[0]
+    assert missing.observing_eligible.iloc[0]
+
+
+def test_reported_only_discovery_prefilters_tns_before_row_cap(config):
+    namespace=s.search_namespace(config)
+    lsst=s.build_lasair_query('LSST',namespace,ASOF)
+    ztf=s.build_lasair_query('ZTF',namespace,ASOF)
+    assert "objects.tns_name IS NOT NULL" in lsst['conditions']
+    assert 'crossmatch_tns' in ztf['tables']
+    assert "crossmatch_tns.tns_name IS NOT NULL" in ztf['conditions']
+    assert 'crossmatch_tns' not in s.counterpart_query('ZTF',named_target(),config,ASOF)['tables']
+
+
+def test_ml_rejection_fetches_replacements_without_resurrecting_contaminants(config,tmp_path,monkeypatch):
+    candidates,phot,histories,_=s.demo_data(config,ASOF)
+    first=s.evaluate(candidates,phot,config,ASOF,histories)[1]
+    bad=set(first.object_key.head(2))
+    candidates['ml_status']='not_requested';candidates['ml_probabilities']='[]'
+    called=[]
+    def classify(candidates,review,runtime,requested_keys=None,deadline=None):
+        result=candidates.copy();called.extend(requested_keys)
+        for index,row in result.iterrows():
+            if row.object_key in requested_keys:
+                label='AGN' if row.object_key in bad else 'SN Ia'
+                result.loc[index,'ml_status']='available'
+                result.loc[index,'ml_probabilities']=json.dumps([dict(classifier_name='test',class_name=label,probability=.99)])
+        return result,pd.DataFrame(),pd.DataFrame()
+    monkeypatch.setattr(s,'fetch_ml',classify)
+    _,review,_,_,_,_,_=s.screen_shortlist_ml(candidates,phot,histories,s.Runtime(config,tmp_path),ASOF)
+    final=s.observing_top(review,config)
+    assert len(final)==30
+    assert not set(final.object_key)&bad
+    assert final.ml_status.eq('available').all()
+    assert len(set(called))>=32
+    assert review.set_index('object_key').loc[list(bad),'ml_veto'].all()
+
+
+def test_reliable_red_g_r_cannot_be_hidden_by_a_blue_r_i(config):
+    colours=[dict(survey='ZTF',pair='g-r',colour=.69,error=.10,limit=.3,mjd=ASOF-.2,dt=.1),
+             dict(survey='ZTF',pair='r-i',colour=.19,error=.08,limit=.2,mjd=ASOF-.2,dt=.1)]
+    result=s.colour_evidence(colours,config,ASOF)
+    assert result['rank_colour_pair']=='g-r'
+    assert result['colour_rejected']
+    assert result['colour_state']=='red'
+
+
+def test_noisy_colour_stays_uncertain_instead_of_becoming_blue(config):
+    colours=[dict(survey='ZTF',pair='g-r',colour=.1,error=.4,limit=.3,mjd=ASOF-.2,dt=.1)]
+    result=s.colour_evidence(colours,config,ASOF)
+    assert not result['colour_rejected']
+    assert not result['measured_blue']
+    assert result['colour_state']=='uncertain'
+
+
+def test_alerce_lsst_adapter_preserves_native_njy_tai_flags_and_visit_dedup(config):
+    record=dict(band=1,band_map={'1':'g'},mjd=ASOF,psfFlux=10000.,psfFluxErr=100.,
+                measurement_id=171234567891234567,visit=100,reliability=.9)
+    data=s.parse_alerce_lsst({'detections':[record],'forced_photometry':[record]},'TNS:example')
+    assert data.flux_ujy.iloc[0]==10.
+    assert (ASOF-data.mjd.iloc[0])*86400==pytest.approx(37.,abs=1e-5)
+    assert data.measurement_id.iloc[0]=='171234567891234567'
+    assert len(s.clean_photometry(data))==1
+    bad=s.parse_alerce_lsst({'detections':[{**record,'psfFlux_flag':True}]},'TNS:example')
+    assert bad.quality_bad.iloc[0]
+
+
+def test_alerce_fetch_covers_more_than_60_eligible_objects_and_reuses_cache(config,tmp_path,monkeypatch):
+    config['alerce'].update(enabled=True,workers=2,min_interval_seconds=.001)
+    candidates=[];native=[];aliases={};calls=[]
+    for i in range(70):
+        key=f'ZTF:ZTF26unit{i}'
+        row=candidate(key,'ZTF',10.+i*.01,f'2026unit{i}')
+        row.update(object_id=f'ZTF26unit{i}',native_keys=key)
+        candidates.append(row);native.append(row);aliases[key]=key
+    def get(url,**kwargs):
+        calls.append(url)
+        points=[dict(fid=1,mjd=ASOF-age,magpsf=19.+.03*age,sigmapsf=.03,isdiffpos=1,drb=.99,candid=i) for i,age in enumerate((2.,.2))]
+        return s.SimpleNamespace(status_code=200,json=lambda:{'detections':points,'non_detections':[]})
+    monkeypatch.setattr(s.requests,'get',get)
+    runtime=s.Runtime(config,tmp_path)
+    phot,status,complete=s.alerce_histories(pd.DataFrame(native),pd.DataFrame(candidates),aliases,runtime,ASOF)
+    assert len(complete)==70 and len(status)==70
+    assert phot.object_key.nunique()==70
+    assert len(calls)==70
+    s.alerce_histories(pd.DataFrame(native),pd.DataFrame(candidates),aliases,runtime,ASOF)
+    assert len(calls)==70
+
+
+def test_ztf_batch_histories_cache_each_object_with_one_http_request(config,tmp_path,monkeypatch):
+    monkeypatch.setenv('LASAIR_ZTF_TOKEN','dummy_for_test')
+    runtime=s.Runtime(config,tmp_path)
+    client=s.BoundedLasair('ZTF',runtime)
+    native=[];aliases={};keys=set()
+    for i in range(10):
+        key=f'ZTF:ZTF26unit{i}';native.append(dict(object_key=key,object_id=f'ZTF26unit{i}',survey='ZTF',last_mjd=ASOF))
+        aliases[key]=key;keys.add(key)
+    requests=[]
+    def request(method,parameters,refresh=False):
+        requests.append((method,parameters))
+        return [dict(objectId=oid,candidates=[]) for oid in parameters['objectIds'].split(',')]
+    monkeypatch.setattr(client,'request',request)
+    assert s.prefetch_ztf_batches(pd.DataFrame(native),aliases,keys,set(),client,runtime)
+    assert len(requests)==1 and requests[0][0]=='objects'
+    assert all(client.cached_object(row['object_id'],ASOF)[1] for row in native)
+
+
+def test_final_ranked_csv_keeps30_while_only10_receive_atlas(config,tmp_path):
+    candidates,phot,histories,reports=s.demo_data(config,ASOF)
+    review,top,bins,colours=s.evaluate(candidates,phot,config,ASOF,histories)
+    result=s.export_run(tmp_path,review,top,bins,phot,colours,reports,histories,pd.DataFrame(),config,
+                        s.Runtime(config,tmp_path/'cache'),datetime.now(timezone.utc),'demo',ASOF)
+    ranked=pd.read_csv(tmp_path/result['paths']['ranked_candidates'])
+    pre=pd.read_csv(tmp_path/result['paths']['pre_atlas_ranked_candidates'])
+    assert len(ranked)==30 and len(pre)==30
+    assert config['atlas']['top_n']==10
+    assert not result['selection_summary']['atlas_results_incorporated']
+
+
+def test_observing_csv_ranks_are_contiguous_after_brightness_filter(config):
+    candidates,phot,histories,_=s.demo_data(config,ASOF)
+    review,_,_,_=s.evaluate(candidates,phot,config,ASOF,histories)
+    first=s.ranked_provisional(review).index[0]
+    review.loc[first,'observing_eligible']=False
+    result=s.observing_top(review,config)
+    assert result['rank'].tolist()==list(range(1,31))
+    assert result['provisional_rank'].iloc[0]==2
+    assert review.loc[first,'rank']==1
+
+
+def test_known_tde_ml_conflict_is_explicit_and_not_silently_overridden(config,tmp_path):
+    probabilities=[dict(classifier_name='stamp_model',classifier_version='201',class_name='AGN',probability=.77)]
+    candidates=named_target(known_tde_match=True,ml_status='available',ml_probabilities=json.dumps(probabilities))
+    phot=lightcurve()
+    review,top,bins,colours=s.evaluate(candidates,phot,config,ASOF)
+    assert not review.selected.iloc[0]
+    assert review.classification_conflict.iloc[0]=='known_TDE_with_ML_contaminant_veto'
+    result=s.export_run(tmp_path,review,top,bins,phot,colours,pd.DataFrame(),pd.DataFrame(),pd.DataFrame(),config,
+                        s.Runtime(config,tmp_path/'cache'),datetime.now(timezone.utc),'replay',ASOF,
+                        ml_probabilities=pd.DataFrame())
+    conflicts=pd.read_csv(tmp_path/result['paths']['classification_conflicts'])
+    saved=pd.read_csv(tmp_path/result['paths']['ml_probabilities'])
+    assert len(conflicts)==1 and saved.probability.iloc[0]==.77
+
+
+@pytest.mark.parametrize('classification',['CV','CV/Nova','Nova','YSO','Variable Star','LBV','Impostor-SN','QSO','BL Lac'])
+def test_authoritative_tns_contaminants_are_removed_even_if_ml_is_missing(config,classification):
+    candidates=named_target(tns_prefix='AT',tns_type=classification,ml_status='no_classifications')
+    review,_,_,_=s.evaluate(candidates,lightcurve(),config,ASOF)
+    assert not review.selected.iloc[0]
+    assert 'TNS classification' in review.reasons.iloc[0] or 'known AGN' in review.reasons.iloc[0]
+
+
+def test_weak_consistent_brightening_is_possible_rise_and_ranks_above_flat(config):
+    weak=named_target()
+    flat=named_target();flat['object_key']='TNS:flat_control';flat['tns_name']='2026flatcontrol'
+    parts=[lightcurve(band='g',ages=(2.,.2),rate=.02),lightcurve(band='r',ages=(2.,.2),rate=.02,offset=.2),
+           lightcurve(band='g',ages=(2.,.2),rate=0.,key='TNS:flat_control'),
+           lightcurve(band='r',ages=(2.,.2),rate=0.,offset=.2,key='TNS:flat_control')]
+    review,top,_,_=s.evaluate(pd.concat([weak,flat]),pd.concat(parts),config,ASOF)
+    assert review.set_index('object_key').loc['TNS:example','trend']=='possible_rise'
+    assert review.selected.all() and top.object_key.iloc[0]=='TNS:example'

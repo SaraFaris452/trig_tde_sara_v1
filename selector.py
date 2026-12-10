@@ -7,6 +7,7 @@ nuclear_tde_pipeline_v5 (December 2026). Missing measurements stay provisional.
 from __future__ import annotations
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -25,6 +26,7 @@ import shlex
 import sqlite3
 import sys
 import time
+import threading
 from types import SimpleNamespace
 from urllib.parse import quote, urljoin, urlparse
 from zoneinfo import ZoneInfo
@@ -39,21 +41,24 @@ from astropy.time import Time
 from astropy.utils import iers
 from dotenv import load_dotenv
 iers.conf.auto_download = False
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 LOG = logging.getLogger("trig_tde_sara")
 ENDPOINTS = {"LSST": "https://api.lasair.lsst.ac.uk/api", "ZTF": "https://lasair-ztf.lsst.ac.uk/api"}
 DEFAULTS = {
     "selector": {"name": "trig_tde_sara", "owner": "Sara Faris", "chpc_username": "u6080952",
                  "repo": "", "tag": VERSION, "mode": "singular"},
     "discovery": {"lookback_days": 30., "pool_days": 30., "mag_limit": 23., "surveys": ["LSST", "ZTF"],
-                  "max_query_rows": 5000, "page_size": 500, "max_history_targets": 60,
+                  "max_query_rows": 10000, "page_size": 1000, "max_history_targets": 1000,
                   "tns_mode": "reported", "tns_seeds": True, "max_tns_seeds": 30,
-                  "tns_staged_file": None, "crossmatch_radius_arcsec": .7},
+                  "tns_staged_file": None, "crossmatch_radius_arcsec": .7,
+                  "history_batch_size": 10},
     "cuts": {"mag_limit": 21., "nuclear_radius_arcsec": 1., "min_detections": 2,
              "min_nights": 2, "sherlock_classes": ["NT", "SN"], "include_agn": False,
              "excluded_tns_prefixes": ["SN", "CV", "VS", "AGN"], "exclude_confirmed_sne": True,
              "blue_limits": {"g-r": .3, "r-i": .2, "i-z": .2}, "colour_dt_days": 1.,
-             "colour_sigma": 2., "rise_window_days": 14., "min_rise_span_days": .5,
+             "red_limits": {"g-r": .6, "r-i": .5, "i-z": .5},
+             "max_colour_error": .25, "possible_rise_sigma": 1.,
+             "colour_sigma": 2., "rise_window_days": 30., "min_rise_span_days": .5,
              "min_rise_bins": 2, "trend_sigma": 2., "fade_sigma": 3., "rate_sigma": 2., "max_rise_rate": .4,
              "max_reduced_chi2": 25., "bin_days": .5, "snr_min": 5., "quality_min": .5,
              "recent_rise_window_days": 6., "min_recent_rise_span_days": .5,
@@ -61,13 +66,14 @@ DEFAULTS = {
              "max_current_mag_age_days": 3., "dec_min": -90., "dec_max": 90.},
     "ranking": {"top_n": 30, "colour_weight": .5, "rise_weight": .5,
                 "colour_scale_mag": .15, "rise_scale_mag_per_day": .05,
-                "ea_bonus": .03, "ep_bonus": 0., "tde_bonus": .05},
+                "ea_bonus": .03, "ep_bonus": 0., "tde_bonus": .05,
+                "order": "blue_rising_first", "long_rise_bonus": .03, "long_rise_min_days": 15.},
     "context": {"ea_file": "data/ea_spectroscopic.csv", "ea_radius_arcsec": 2.,
                 "known_tde_file": "data/known_tdes.csv", "known_tde_radius_arcsec": 1.,
                 "agn_file": None, "ep_file": "data/ep_notices.jsonl", "ep_max_dt_days": 30.},
     "tns": {"photometry": True, "trusted_difference_instruments": [], "band_map": {},
-            "cache_hours": 24., "min_request_interval_seconds": 3.},
-    "ml": {"enabled": True, "max_targets": 60, "cache_hours": 24., "contaminant_probability": .5,
+            "cache_hours": 24., "min_request_interval_seconds": 3., "max_new_objects": 30},
+    "ml": {"enabled": True, "max_targets": 240, "max_seconds": 180., "cache_hours": 24., "contaminant_probability": .5,
            "contaminant_classes": ["AGN", "QSO", "Quasar", "Blazar", "BL Lac", "CV", "CV/Nova", "Nova", "YSO",
                                    "VS", "Variable Star", "LPV", "Mira", "SR", "RRL", "RR Lyrae", "RRab", "RRc",
                                    "CEP", "Cepheid", "DSCT", "delta Scuti", "EA", "EB/EW", "ECL", "EB", "EW"]},
@@ -77,7 +83,9 @@ DEFAULTS = {
                   "fiber_type": "BOSS", "ir_brightness": "F", "ir_policy_confirmed": False,
                   "valid_days": 2., "search_radius": 1.},
     "runtime": {"output_root": "outputs", "cache_dir": "cache", "hourly_budget": 85,
-                "request_budget": 80, "history_cache_hours": 168., "timeout_seconds": 30, "max_runtime_seconds": 900},
+                "request_budget": 80, "history_cache_hours": 168., "timeout_seconds": 30, "max_runtime_seconds": 1050},
+    "alerce": {"enabled": True, "lookback_days": 120., "cache_hours": 24.,
+               "workers": 12, "min_interval_seconds": .5, "max_requests": 1200, "max_lag_days": 1., "max_seconds": 480.},
 }
 
 
@@ -102,7 +110,8 @@ def read_config(path=None):
     if not set(config["discovery"]["surveys"]) <= set(ENDPOINTS):
         raise ValueError("Only LSST and ZTF are supported discovery brokers")
     integer_options = {"ranking": ["top_n"], "atlas": ["top_n", "max_pending_checks"], "ml": ["max_targets"],
-        "discovery": ["max_query_rows", "page_size", "max_history_targets", "max_tns_seeds"],
+        "discovery": ["max_query_rows", "page_size", "max_history_targets", "max_tns_seeds", "history_batch_size"],
+        "tns": ["max_new_objects"], "alerce": ["workers", "max_requests"],
         "runtime": ["hourly_budget", "request_budget"], "cuts": ["min_detections", "min_nights", "min_rise_bins", "min_quadratic_bins"],
         "observing": ["n_exposures"]}
     for section, names in integer_options.items():
@@ -110,18 +119,19 @@ def read_config(path=None):
             v = config[section][name]
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
                 raise ValueError(section + "." + name + " must be a positive integer")
-    for section in ("cuts", "ranking", "discovery", "context", "atlas", "observing", "runtime", "tns", "ml"):
+    for section in ("cuts", "ranking", "discovery", "context", "atlas", "observing", "runtime", "tns", "ml", "alerce"):
         for name, value in config[section].items():
             if isinstance(value, (int, float)) and not isinstance(value, bool) and not np.isfinite(value):
                 raise ValueError(section + "." + name + " must be finite")
     positive = {"cuts": ["nuclear_radius_arcsec", "colour_dt_days", "rise_window_days", "min_rise_span_days",
                         "trend_sigma", "fade_sigma", "rate_sigma", "max_reduced_chi2", "bin_days", "snr_min", "max_current_mag_age_days",
                         "recent_rise_window_days", "min_recent_rise_span_days"],
-                "ranking": ["colour_scale_mag", "rise_scale_mag_per_day"],
+                "ranking": ["colour_scale_mag", "rise_scale_mag_per_day", "long_rise_min_days"],
                 "discovery": ["lookback_days", "pool_days", "crossmatch_radius_arcsec"],
                 "atlas": ["lookback_days", "refresh_days"], "observing": ["valid_days", "search_radius"],
                 "runtime": ["timeout_seconds", "max_runtime_seconds", "history_cache_hours"],
-                "tns": ["cache_hours", "min_request_interval_seconds"], "ml": ["cache_hours"]}
+                "tns": ["cache_hours", "min_request_interval_seconds"], "ml": ["cache_hours", "max_seconds"],
+                "alerce": ["lookback_days", "cache_hours", "min_interval_seconds", "max_lag_days", "max_seconds"]}
     for section, names in positive.items():
         for name in names:
             if config[section][name] <= 0:
@@ -133,6 +143,8 @@ def read_config(path=None):
         raise ValueError("A quadratic needs at least four bins for a residual check")
     if not c["min_recent_rise_span_days"] <= c["recent_rise_window_days"] <= c["rise_window_days"]:
         raise ValueError("Recent-rise span/window must fit inside the history window")
+    if not 0 < c["possible_rise_sigma"] < c["trend_sigma"]:
+        raise ValueError("possible_rise_sigma must be positive and below trend_sigma")
     if c["max_rise_rate"] is not None and c["max_rise_rate"] <= 0:
         raise ValueError("max_rise_rate must be null or positive")
     if not -90 <= c["dec_min"] <= c["dec_max"] <= 90:
@@ -143,10 +155,18 @@ def read_config(path=None):
         raise ValueError("Use supported adjacent-band colour names")
     if any(not np.isfinite(x) for x in c["blue_limits"].values()):
         raise ValueError("Colour limits must be finite")
-    if any(r[n] < 0 for n in ("colour_weight", "rise_weight", "ea_bonus", "ep_bonus", "tde_bonus")):
+    if any(r[n] < 0 for n in ("colour_weight", "rise_weight", "ea_bonus", "ep_bonus", "tde_bonus", "long_rise_bonus")):
         raise ValueError("Ranking weights and bonuses must be nonnegative")
     if not math.isclose(r["colour_weight"] + r["rise_weight"], 1.):
         raise ValueError("Colour and rise weights must sum to one")
+    if r["order"] != "blue_rising_first":
+        raise ValueError("ranking.order must be blue_rising_first")
+    if config["discovery"]["history_batch_size"] > 10:
+        raise ValueError("Lasair history batches must contain at most 10 objects")
+    if not c["red_limits"] or set(c["red_limits"]) != set(c["blue_limits"]):
+        raise ValueError("red_limits and blue_limits must define the same colour pairs")
+    if any(not np.isfinite(c["red_limits"][key]) or c["red_limits"][key] <= value for key, value in c["blue_limits"].items()):
+        raise ValueError("Each strong-red threshold must be above its blue threshold")
     if config["discovery"]["mag_limit"] < c["mag_limit"]:
         raise ValueError("Discovery magnitude limit must be at least the observing magnitude limit")
     if not 0 <= config["ml"]["contaminant_probability"] <= 1:
@@ -315,7 +335,7 @@ def joint_trend(bins, config, as_of):
     c = config["cuts"]
     missing = dict(trend="insufficient", rise_rate=np.nan, rise_rate_err=np.nan,
                    rise_sigma=np.nan, rise_span_days=0., rise_bins=0, trend_chi2=np.nan,
-                   n_fit_series=0, rising_series=0, fading_series=0, rise_rate_max=np.nan,
+                   n_fit_series=0, rising_series=0, possible_rising_series=0, fading_series=0, rise_rate_max=np.nan,
                    rise_rate_series="", rise_rate_kind="fitted_interval_average",
                    instantaneous_rise_rate=np.nan, rate_model="", rate_fit_order=0,
                    brightening_sigma=np.nan, fit_flags="", trend_series="[]", rise_rate_max_lower=np.nan)
@@ -364,33 +384,37 @@ def joint_trend(bins, config, as_of):
         down = signal < -c["fade_sigma"] or any(x < -c["fade_sigma"] for x in changes)
         entry["trend"] = ("mixed" if up and down else "rising" if up else
                           "fading" if signal < -c["fade_sigma"] and pair_sigma < -c["trend_sigma"] else
-                          "uncertain" if down else "flat")
+                          "uncertain" if down else
+                          "possible_rise" if signal > c["possible_rise_sigma"] and pair_sigma > 0 else "flat")
         try:
             entry.update(fit_series_rate(recent, c))
         except (ValueError, np.linalg.LinAlgError):
             entry["fit_flags"] = ["rate_fit_unavailable"]
         if abs(pair_sigma) <= c["trend_sigma"]:
-            entry["fit_flags"].append("latest_pair_change_not_significant")
+            entry.setdefault("fit_flags", []).append("latest_pair_change_not_significant")
         details.append(entry)
     rising = [e for e in details if e["trend"] == "rising"]
+    possible = [e for e in details if e["trend"] == "possible_rise"]
     mixed = [e for e in details if e["trend"] == "mixed"]
     fading = [e for e in details if e["trend"] == "fading"]
     fitted = [e for e in details if "rise_rate" in e]
     assessed = [e for e in details if e["trend"] not in {"insufficient", "insufficient_recent"}]
     # One fading band does not veto a rising, mixed, flat or uncertain band.
     uncertain = [e for e in details if e["trend"] == "uncertain"]
-    state = ("mixed" if mixed or (rising and (fading or uncertain)) else "rising" if rising else
+    state = ("mixed" if mixed or ((rising or possible) and (fading or uncertain)) else "rising" if rising else
+             "possible_rise" if possible else
              "fading" if assessed and all(e["trend"] == "fading" for e in assessed) else
              "uncertain" if fading or any(e["trend"] == "uncertain" for e in assessed) else
              "flat" if assessed else "insufficient")
     # Report one well-supported series explicitly, rather than averaging
     # physically different passband slopes. All per-series rates remain saved.
-    choices = [e for e in rising + mixed if "rise_rate" in e] or fitted
+    choices = [e for e in rising + possible + mixed if "rise_rate" in e] or fitted
     chosen = sorted(choices, key=lambda e: (-e["rate_fit_bins"], -e["rate_fit_span_days"],
                                           e["rise_rate_err"], e["fit_series"]))[0] if choices else None
     result = {**missing, "trend": state, "rise_bins": sum(e["history_bins"] for e in details),
               "rise_span_days": max((e["history_span_days"] for e in details), default=0.),
               "n_fit_series": len(fitted), "rising_series": len(rising), "fading_series": len(fading),
+              "possible_rising_series": len(possible),
               "mixed_series": len(mixed), "uncertain_series": len(uncertain)}
     if chosen:
         result.update({k: chosen[k] for k in ("rise_rate", "rise_rate_err", "instantaneous_rise_rate", "rate_model", "rate_fit_order")})
@@ -429,6 +453,33 @@ def measure_colours(bins, config, as_of):
             if possibilities:
                 rows.append(max(possibilities, key=lambda x: (x["mjd"], -x["dt"])))
     return rows
+
+
+def long_rise_evidence(bins, config, as_of):
+    """Soft evidence of extended brightening, not a continuous-rise claim.
+
+    Both the early and late portions of a >15-day observed baseline must
+    brighten in measured flux. First-detection age alone earns no bonus.
+    """
+    result = {"long_rise_supported": False, "rise_baseline_days": 0., "long_rise_series": ""}
+    if bins.empty:
+        return result
+    cuts = config["cuts"]
+    good = bins[bins.snr.ge(cuts["snr_min"]) & np.isfinite(bins.fluxerr_ujy) & bins.fluxerr_ujy.gt(0)]
+    for series, data in good.groupby("fit_series"):
+        data = data.sort_values("mjd")
+        if len(data) < 4 or data.mjd.iloc[-1] < as_of - cuts["max_current_mag_age_days"]:
+            continue
+        span = float(data.mjd.iloc[-1] - data.mjd.iloc[0])
+        if span <= config["ranking"]["long_rise_min_days"]:
+            continue
+        early, late = data.iloc[:len(data)//2], data.iloc[len(data)//2:]
+        if any(block.mjd.max() - block.mjd.min() < cuts["min_recent_rise_span_days"] for block in (early, late)):
+            continue
+        if all(temporal_brightness_change(block)["brightening_sigma"] > cuts["trend_sigma"] for block in (early, late)):
+            if span > result["rise_baseline_days"]:
+                result.update(long_rise_supported=True, rise_baseline_days=span, long_rise_series=str(series))
+    return result
 
 
 def canonicalize(candidates, radius):
@@ -514,11 +565,15 @@ def context_reasons(row, config):
     if c["sherlock_classes"] and not classes.intersection(c["sherlock_classes"]):
         reasons.append("Sherlock class outside allow-list")
     prefixes, types = label_tokens(row.get("tns_prefix")), label_tokens(row.get("tns_type"))
-    agn = any(any(word in t for word in ("AGN", "QSO", "QUASAR")) for t in classes | types | label_tokens(row.get("host_type")))
+    agn = any(any(word in t for word in ("AGN", "QSO", "QUASAR", "BLAZAR", "BL LAC", "BLLAC")) for t in classes | types | label_tokens(row.get("host_type")))
     if not c["include_agn"] and (agn or truth(row.get("agn_match"))):
         reasons.append("known AGN context")
     if "VS" in classes or "CV" in classes:
         reasons.append("stellar context")
+    known_stellar = {"CV", "CVNOVA", "NOVA", "DWARFNOVA", "CATACLYSMICVARIABLE", "YSO", "VS",
+                     "VARIABLESTAR", "VARSTAR", "STAR", "LBV", "IMPOSTORSN", "SNIMPOSTOR", "MDWARF"}
+    if {re.sub(r"[^A-Z0-9]", "", value) for value in types}.intersection(known_stellar):
+        reasons.append("known stellar/non-TDE TNS classification")
     if prefixes.intersection(c["excluded_tns_prefixes"]):
         reasons.append("excluded TNS prefix")
     if c["exclude_confirmed_sne"] and any(t == "SN" or t.startswith("SN ") or t.startswith("SN-") for t in types):
@@ -631,84 +686,149 @@ def normalise_ml_records(payload, inherited=None):
     return []
 
 
-def fetch_ml(candidates, review, runtime):
-    """Public ALeRCE probabilities, cached and bounded; missing ML never vetoes.
-
-    Endpoint paths follow the official alerce Python client 2.4.0. Classifier
-    name/version, native ID and provider are preserved in every saved record.
-    """
+def fetch_ml(candidates, review, runtime, requested_keys=None, deadline=None):
+    """Paced, concurrent public probability lookups with explicit missing states."""
     result = candidates.copy()
     m = runtime.config["ml"]
     if not m["enabled"]:
-        result["ml_status"] = "disabled"
-        result["ml_probabilities"] = "[]"
+        result["ml_status"], result["ml_probabilities"] = "disabled", "[]"
         return result, pd.DataFrame(), pd.DataFrame()
     directory = runtime.cache / "ml"
     directory.mkdir(parents=True, exist_ok=True)
-    records, status, blocked = [], [], set()
-    keys = set(ranked_provisional(review).head(m["max_targets"]).object_key)
+    keys = set(requested_keys) if requested_keys is not None else set(ranked_provisional(review).head(m["max_targets"]).object_key)
+    jobs = []
     for index, target in result.iterrows():
         if target.object_key not in keys:
-            result.loc[index, "ml_status"] = "not_requested"
-            result.loc[index, "ml_probabilities"] = "[]"
+            if not str(target.get("ml_status", "")) or str(target.get("ml_status")) == "nan":
+                result.loc[index, "ml_status"] = "not_requested"
+            if not isinstance(target.get("ml_probabilities"), str) or not target.get("ml_probabilities"):
+                result.loc[index, "ml_probabilities"] = "[]"
             continue
-        combined = []
         native = str(target.get("native_keys") or target.object_key).split(";")
-        states = []
         for key in native:
             survey, _, oid = key.partition(":")
-            if survey not in {"LSST", "ZTF"} or not re.fullmatch(r"[A-Za-z0-9_]+", oid):
-                continue
-            cache_key = hashlib.sha256(key.encode()).hexdigest()
-            path = directory / (cache_key + ".json")
-            cached = False
-            state = "unavailable"
-            probabilities = []
-            try:
-                if path.exists() and time.time() - path.stat().st_mtime < m["cache_hours"] * 3600:
-                    saved = json.loads(path.read_text())
-                    probabilities, state, cached = saved["probabilities"], saved["status"], True
-                elif survey in blocked:
-                    state = "deferred"
+            if survey in {"LSST", "ZTF"} and re.fullmatch(r"[A-Za-z0-9_]+", oid):
+                jobs.append((index, str(target.object_key), key, survey, oid))
+    lock, blocked = threading.Lock(), set()
+    pacing = {"next": time.monotonic()}
+    deadline = deadline if deadline is not None else runtime.started + runtime.config["runtime"]["max_runtime_seconds"] - 30.
+    def obtain(job):
+        index, canonical, key, survey, oid = job
+        path = directory / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+        cached, probabilities, state, fetched = False, [], "unavailable", ""
+        try:
+            if path.exists() and time.time() - path.stat().st_mtime < m["cache_hours"] * 3600:
+                saved = json.loads(path.read_text())
+                probabilities, state, cached = saved["probabilities"], saved["status"], True
+                fetched = saved.get("fetched_utc", "")
+            else:
+                runtime.check_time()
+                if time.monotonic() >= deadline:
+                    raise BudgetExceeded("ML stage time allowance exhausted")
+                with lock:
+                    if survey in blocked:
+                        raise BudgetExceeded("ML provider deferred after rate limit")
+                    delay = max(0., pacing["next"] - time.monotonic())
+                    pacing["next"] = max(pacing["next"], time.monotonic()) + runtime.config["alerce"]["min_interval_seconds"]
+                if delay:
+                    time.sleep(delay)
+                if time.monotonic() >= deadline:
+                    raise BudgetExceeded("ML stage time allowance exhausted")
+                if survey == "ZTF":
+                    url = "https://api.alerce.online/ztf/v1/objects/" + quote(oid, safe="") + "/probabilities"
+                    parameters = None
                 else:
-                    runtime.check_time()
-                    if survey == "ZTF":
-                        url = "https://api.alerce.online/ztf/v1/objects/" + quote(oid, safe="") + "/probabilities"
-                        parameters = None
-                    else:
-                        url = "https://api-lsst.alerce.online/probability_api/probability"
-                        parameters = {"survey_id": "lsst", "oid": oid}
-                    response = requests.get(url, params=parameters, timeout=min(10, runtime.config["runtime"]["timeout_seconds"]), allow_redirects=False)
-                    if response.status_code == 429:
+                    url = "https://api-lsst.alerce.online/probability_api/probability"
+                    parameters = {"survey_id": "lsst", "oid": oid}
+                response = requests.get(url, params=parameters, timeout=min(10, runtime.config["runtime"]["timeout_seconds"]), allow_redirects=False)
+                fetched = datetime.now(timezone.utc).isoformat()
+                if response.status_code == 429:
+                    with lock:
                         blocked.add(survey)
-                        state = "rate_limited"
-                    elif response.status_code in {204, 404}:
-                        state = "no_classifications"
-                    elif response.status_code != 200:
-                        raise AccessError(f"ALeRCE {survey} HTTP {response.status_code}")
-                    else:
-                        payload = response.json()
-                        probabilities = normalise_ml_records(payload)
-                        state = "available" if probabilities else "no_supported_probabilities"
-                    if state in {"available", "no_classifications", "no_supported_probabilities"}:
-                        json_file(path, {"status": state, "probabilities": probabilities,
-                                         "fetched_utc": datetime.now(timezone.utc).isoformat(), "native_key": key})
-            except BudgetExceeded:
-                blocked.update({"LSST", "ZTF"})
-                state = "deferred_time_budget"
-            except (requests.RequestException, AccessError, ValueError, OSError, KeyError):
-                state = "unavailable"
-            labelled = [{**p, "provider": "ALeRCE", "survey": survey, "native_key": key,
-                         "object_key": target.object_key} for p in probabilities]
-            combined.extend(labelled)
-            records.extend(labelled)
-            states.append(state)
-            status.append({"object_key": target.object_key, "native_key": key, "provider": "ALeRCE", "status": state, "cached": cached})
-        result.loc[index, "ml_probabilities"] = json.dumps(combined, sort_keys=True)
-        result.loc[index, "ml_status"] = "available" if combined else ";".join(sorted(set(states))) or "unavailable"
-    runtime.events.append({"stage": "ML", "targets_requested": len(keys), "native_lookups": len(status),
+                    state = "deferred"
+                elif response.status_code in {204, 404}:
+                    state = "no_classifications"
+                elif response.status_code != 200:
+                    state = "unavailable"
+                else:
+                    probabilities = normalise_ml_records(response.json())
+                    state = "available" if probabilities else "no_supported_probabilities"
+                if state in {"available", "no_classifications", "no_supported_probabilities"}:
+                    json_file(path, {"status": state, "probabilities": probabilities, "fetched_utc": fetched, "native_key": key})
+        except BudgetExceeded:
+            state = "deferred_time_budget"
+        except (requests.RequestException, ValueError, OSError, KeyError):
+            state = "unavailable"
+        labelled = [{**record, "provider": "ALeRCE", "survey": survey, "native_key": key,
+                     "object_key": canonical, "fetched_utc": fetched} for record in probabilities]
+        status = {"object_key": canonical, "native_key": key, "provider": "ALeRCE", "status": state, "cached": cached}
+        return index, labelled, status
+    grouped, states, records, statuses = defaultdict(list), defaultdict(list), [], []
+    with ThreadPoolExecutor(max_workers=runtime.config["alerce"]["workers"]) as executor:
+        for index, probabilities, status in executor.map(obtain, jobs):
+            grouped[index].extend(probabilities)
+            states[index].append(status["status"])
+            records.extend(probabilities)
+            statuses.append(status)
+    for index, target in result.iterrows():
+        if target.object_key not in keys:
+            continue
+        probabilities = grouped[index]
+        result.loc[index, "ml_probabilities"] = json.dumps(probabilities, sort_keys=True)
+        result.loc[index, "ml_status"] = ("available" if probabilities else
+            "deferred_time_budget" if states[index] and all(s in {"deferred", "deferred_time_budget"} for s in states[index]) else
+            ";".join(sorted(set(states[index]))) or "unavailable")
+    runtime.events.append({"stage": "ML", "targets_requested": len(keys), "native_lookups": len(statuses),
                            "probability_records": len(records), "missing_policy": "keep with flag"})
-    return result, pd.DataFrame(records), pd.DataFrame(status)
+    return result, pd.DataFrame(records), pd.DataFrame(statuses)
+
+
+def screen_shortlist_ml(candidates, photometry, histories, runtime, as_of):
+    """Attempt ML for every final candidate and requested ATLAS target.
+
+    After a contaminant is removed, examine its replacement. Unavailable ML
+    is kept; a lookup never attempted is labelled pending, not unavailable.
+    """
+    config = runtime.config
+    attempted, probability_rows, status_rows = set(), [], []
+    for row in candidates.to_dict("records"):
+        if str(row.get("ml_status", "")) not in {"", "nan", "not_requested", "deferred", "deferred_time_budget"}:
+            attempted.add(row["object_key"])
+    calls = 0
+    deadline = min(time.monotonic() + config["ml"]["max_seconds"],
+                   runtime.started + config["runtime"]["max_runtime_seconds"] - 30.)
+    while True:
+        review, top, bins, colours = evaluate(candidates, photometry, config, as_of, histories)
+        if not config["ml"]["enabled"]:
+            break
+        ordered = ranked_provisional(review)
+        eligible = ordered[ordered.brightness_eligible].head(config["ranking"]["top_n"])
+        atlas = ordered.head(config["atlas"]["top_n"]) if config["atlas"]["enabled"] else ordered.iloc[:0]
+        needed = list(dict.fromkeys(list(eligible.object_key) + list(atlas.object_key)))
+        pending = [key for key in needed if key not in attempted]
+        if not pending:
+            break
+        if time.monotonic() >= deadline:
+            runtime.issue("ML coverage", "ML time allowance exhausted; unchecked objects remain pending")
+            break
+        try:
+            runtime.check_time()
+        except BudgetExceeded:
+            runtime.issue("ML coverage", "Run deadline reached; unchecked shortlist entries remain pending")
+            break
+        allowance = config["ml"]["max_targets"] - calls
+        if allowance <= 0:
+            runtime.issue("ML coverage", "Shortlist ML budget exhausted; unchecked objects remain pending")
+            break
+        pending = pending[:allowance]
+        candidates, probabilities, statuses = fetch_ml(candidates, review, runtime, requested_keys=pending, deadline=deadline)
+        attempted.update(pending)
+        calls += len(pending)
+        probability_rows.append(probabilities)
+        status_rows.append(statuses)
+    return (candidates, review, top, bins, colours,
+            pd.concat(probability_rows, ignore_index=True) if probability_rows else None,
+            pd.concat(status_rows, ignore_index=True) if status_rows else None)
 
 
 def latest_brightness(data, target, config, as_of):
@@ -733,8 +853,9 @@ def latest_brightness(data, target, config, as_of):
     magnitude = ujy_to_ab(latest.flux_ujy) if latest is not None else np.nan
     epoch = float(latest.mjd) if latest is not None else np.nan
     age = float(as_of - epoch)
-    confirmed = bool(np.isfinite(magnitude) and age <= c["max_current_mag_age_days"])
-    state = ("current_detection" if confirmed else "stale_detection" if latest is not None else
+    confirmed = bool(np.isfinite(magnitude) and age <= config["discovery"]["pool_days"])
+    state = ("current_detection" if confirmed and age <= c["max_current_mag_age_days"] else
+             "older_detection_needs_refresh" if confirmed else "stale_detection" if latest is not None else
              "no_usable_detection" if len(good) else "broker_summary_unverified")
     return {"latest_mag": float(magnitude), "latest_mjd": epoch, "latest_mag_age_days": age,
             "latest_band": str(latest.band) if latest is not None else "",
@@ -747,15 +868,55 @@ def latest_brightness(data, target, config, as_of):
 def ranked_provisional(review):
     if review.empty:
         return review.copy()
-    return review[review.selected].sort_values(["merit", "latest_mag", "object_key"],
-                                               ascending=[False, True, True], kind="stable")
+    return review[review.selected].sort_values(
+        ["ranking_tier", "combined_score", "colour_margin", "rise_score", "latest_mjd", "object_key"],
+        ascending=[True, False, False, False, False, True], kind="stable", na_position="last")
+
+
+def colour_evidence(colours, config, as_of):
+    """A colour consistent with blue is not necessarily measured blue.
+
+    Positive blue evidence uses the measured value. Prefer a reliable g-r;
+    use r-i or i-z if it is missing/too uncertain. Slightly red measurements
+    stay as lower-priority candidates; a strongly red primary colour vetoes.
+    """
+    cuts = config["cuts"]
+    recent = [x for x in colours if as_of - x["mjd"] <= cuts["max_current_mag_age_days"]]
+    evidence = recent or colours
+    reliable = [x for x in evidence if x["error"] <= cuts["max_colour_error"]]
+    # Prefer reliable g-r. Use redder pairs when g-r is unavailable or too
+    # uncertain; do not cherry-pick whichever pair happens to look bluest.
+    best = None
+    for pair in ("g-r", "u-g", "r-i", "i-z", "z-y"):
+        available = [x for x in reliable if x["pair"] == pair]
+        if available:
+            best = min(available, key=lambda x: (x["error"], -x["mjd"]))
+            break
+    if best is None and evidence:
+        best = min(evidence, key=lambda x: (x["error"], -x["mjd"]))
+    blue = bool(best and best["error"] <= cuts["max_colour_error"] and best["colour"] <= best["limit"])
+    reject = bool(best and best in recent and best["colour"] > cuts["red_limits"][best["pair"]]
+                  and best["colour"] - cuts["colour_sigma"] * best["error"] > best["limit"])
+    margin = float(best["limit"] - best["colour"]) if best else np.nan
+    state = ("red" if reject else "measured_blue" if blue and recent else
+             "measured_blue_older" if blue else "uncertain" if evidence else "missing")
+    return {"colour_state": state, "colour_rejected": reject, "measured_blue": bool(blue),
+            "colour_margin": margin, "rank_colour_pair": best["pair"] if best else "",
+            "rank_colour_survey": best["survey"] if best else "",
+            "rank_colour_value": best["colour"] if best else np.nan,
+            "rank_colour_error": best["error"] if best else np.nan,
+            "rank_colour_age_days": as_of - best["mjd"] if best else np.nan,
+            "colour_age_days": as_of - max((x["mjd"] for x in colours), default=np.nan)}
 
 
 def observing_top(review, config):
     pool = ranked_provisional(review)
     if pool.empty:
         return pool
-    return pool[pool.observing_eligible].head(config["ranking"]["top_n"]).copy()
+    result = pool[pool.observing_eligible].head(config["ranking"]["top_n"]).copy()
+    result["provisional_rank"] = result["rank"]
+    result["rank"] = np.arange(1, len(result) + 1)
+    return result
 
 
 def evaluate(candidates, photometry, config, as_of, history_status=None):
@@ -767,11 +928,16 @@ def evaluate(candidates, photometry, config, as_of, history_status=None):
     if history_status is not None and len(history_status):
         histories = {str(key): set(group.status.astype(str)) for key, group in history_status.groupby("object_key")}
     available = set(photometry.object_key.astype(str)) if len(photometry) else set()
+    bin_groups = {str(key): group for key, group in bins.groupby("object_key", sort=False)} if len(bins) else {}
+    raw_groups = {str(key): group for key, group in photometry.groupby("object_key", sort=False)} if len(photometry) else {}
+    empty_bins = bins.iloc[:0]
+    empty_raw = photometry.iloc[:0]
     for target in candidates.to_dict("records"):
         key = target["object_key"]
-        local = bins[bins.object_key.eq(key)] if len(bins) else bins
-        raw = photometry[photometry.object_key.eq(key)] if len(photometry) else photometry
+        local = bin_groups.get(str(key), empty_bins)
+        raw = raw_groups.get(str(key), empty_raw)
         trend = joint_trend(local, config, as_of)
+        duration = long_rise_evidence(local, config, as_of)
         colours = measure_colours(local, config, as_of)
         colour_rows.extend({"object_key": key, **colour} for colour in colours)
         context = context_reasons(target, config)
@@ -794,20 +960,16 @@ def evaluate(candidates, photometry, config, as_of, history_status=None):
             reasons.append("convincingly fading in recent independent epochs")
         if c["max_rise_rate"] is not None and trend["rise_rate_max_lower"] > c["max_rise_rate"]:
             reasons.append("rise faster than configured maximum")
-        # OR across supported colour pairs. A blue compatible measurement wins;
-        # one red band never vetoes another blue band. Stale colours are hints.
-        current_colours = [x for x in colours if as_of - x["mjd"] <= c["max_current_mag_age_days"]]
-        colour_data = current_colours or colours
-        blue = any(x["colour"] - c["colour_sigma"] * x["error"] <= x["limit"] for x in colour_data)
-        robust_red = bool(current_colours) and all(x["colour"] - c["colour_sigma"] * x["error"] > x["limit"] for x in current_colours)
-        if robust_red:
-            reasons.append("all available current colours confidently red")
-        colour_age = as_of - max((x["mjd"] for x in colours), default=np.nan)
+        colour = colour_evidence(colours, config, as_of)
+        if colour["colour_rejected"]:
+            reasons.append("confidently red primary colour")
         flags = [x for x in trend["fit_flags"].split("; ") if x]
         if not colours:
             flags.append("colour_missing_kept")
-        elif not current_colours:
+        elif colour["colour_age_days"] > c["max_current_mag_age_days"]:
             flags.append("colour_measurements_not_current")
+        if colour["colour_state"] == "uncertain":
+            flags.append("colour_uncertain_kept_not_called_blue")
         if unassessed:
             flags.append("history_" + history_state + "_kept")
         if trend["trend"] not in {"rising", "fading"}:
@@ -817,34 +979,50 @@ def evaluate(candidates, photometry, config, as_of, history_status=None):
         if history_state == "partial_history":
             flags.append("partial_history")
         if ml["ml_record_count"] == 0:
-            flags.append("ML_unavailable_kept")
+            flags.append("ML_lookup_pending_kept" if ml["ml_status"] in {"not_requested", "deferred", "deferred_time_budget"} else "ML_unavailable_kept")
+        classification_conflict = "known_TDE_with_ML_contaminant_veto" if truth(target.get("known_tde_match")) and ml["ml_veto"] else ""
+        if classification_conflict:
+            flags.append(classification_conflict)
         if str(target.get("tns_lookup_status", "")) == "not_checked":
             flags.append("tns_classification_not_rechecked")
         if not c["dec_min"] <= number(target.get("dec")) <= c["dec_max"]:
             reasons.append("declination outside configured programme")
-        colour_score = max((1 / (1 + np.exp(np.clip((x["colour"] - x["limit"]) /
-                           np.hypot(r["colour_scale_mag"], x["error"]), -50, 50))) for x in current_colours), default=.5)
+        colour_score = float(1 / (1 + np.exp(np.clip(-colour["colour_margin"] / r["colour_scale_mag"], -50, 50)))) if colours else .5
         rate = trend["rise_rate"]
-        rise_score = .5 + .5 * np.exp(-rate / r["rise_scale_mag_per_day"]) if trend["trend"] in {"rising", "mixed"} and np.isfinite(rate) and rate > 0 else .5
+        rise_strength = .25 if trend["trend"] == "possible_rise" else .5
+        rise_score = .5 + rise_strength * np.exp(-rate / r["rise_scale_mag_per_day"]) if trend["trend"] in {"rising", "possible_rise", "mixed"} and np.isfinite(rate) and rate > 0 else .5
         tde_bonus = r["tde_bonus"] * ml["ml_tde_probability"] if ml["ml_tde_class_available"] else 0.
-        merit = float(np.clip(r["colour_weight"] * colour_score + r["rise_weight"] * rise_score
-            + r["ea_bonus"] * truth(target.get("ea_match")) + r["ep_bonus"] * truth(target.get("ep_match")) + tde_bonus, 0, 1))
+        duration_bonus = r["long_rise_bonus"] if duration["long_rise_supported"] else 0.
+        bonus = r["ea_bonus"] * truth(target.get("ea_match")) + r["ep_bonus"] * truth(target.get("ep_match")) + tde_bonus + duration_bonus
+        combined_score = float(np.clip(r["colour_weight"] * colour_score + r["rise_weight"] * rise_score + bonus, 0, 1))
+        ranking_tier = (5 if unassessed else 0 if colour["measured_blue"] and trend["trend"] == "rising" else
+                        1 if colour["measured_blue"] and (trend["trend"] in {"mixed", "possible_rise"} or duration["long_rise_supported"]) else
+                        2 if trend["trend"] in {"rising", "possible_rise"} else 3 if colour["measured_blue"] else 4)
         brightness = latest_brightness(raw, target, config, as_of)
+        if brightness["brightness_state"] == "older_detection_needs_refresh":
+            flags.append("brightness_older_than_recent_window_needs_refresh")
         atlas_points = raw[raw.survey.eq("ATLAS") & raw.mjd.le(as_of)] if len(raw) else raw
         observing_reasons = []
         if not brightness["brightness_confirmed"]:
             observing_reasons.append("current brightness unconfirmed; await new data/ATLAS")
         elif brightness["latest_mag"] > c["mag_limit"] + 1e-8:
             observing_reasons.append("newest detection fainter than observing limit")
-        rows.append({**target, **trend, **ml, **brightness,
+        brightness_eligible = not observing_reasons
+        if config["ml"]["enabled"] and ml["ml_status"] in {"not_requested", "deferred", "deferred_time_budget"}:
+            observing_reasons.append("ML lookup pending; not yet checked")
+        rows.append({**target, **trend, **ml, **brightness, **colour, **duration,
             "selected": not reasons, "reasons": "; ".join(reasons),
             "observing_eligible": not reasons and not observing_reasons,
+            "brightness_eligible": brightness_eligible,
             "observing_reasons": "; ".join(observing_reasons), "history_state": history_state,
-            "colour_state": "missing" if not colours else "blue_compatible" if blue else "red" if robust_red else "uncertain_or_stale",
-            "colour_age_days": colour_age, "review_flags": "; ".join(sorted(set(flags))),
+            "review_flags": "; ".join(sorted(set(flags))),
             "assessment_state": "context_rejected" if context else "ml_rejected" if ml["ml_veto"] else
                                 "not_assessed" if unassessed else "insufficient_data" if trend["trend"] == "insufficient" else "evaluated",
-            "merit": merit, "colour_score": float(colour_score), "rise_score": float(rise_score),
+            "merit": 0., "combined_score": combined_score, "colour_score": float(colour_score),
+            "rise_score": float(rise_score), "bonus_score": float(bonus), "ranking_tier": ranking_tier,
+            "long_rise_bonus": duration_bonus,
+            "rank_state": "pending_history" if unassessed else "measured_features" if colours and trend["trend"] in {"rising", "possible_rise", "mixed"} else "partial_features",
+            "classification_conflict": classification_conflict,
             "atlas_points": len(atlas_points), "atlas_latest_mjd": float(atlas_points.mjd.max()) if len(atlas_points) else np.nan,
             "n_nights": nights, "n_detections": detections, "n_epoch_bins": epochs,
             "colours": json.dumps(colours, sort_keys=True), "score_is_tde_probability": False})
@@ -857,7 +1035,10 @@ def evaluate(candidates, photometry, config, as_of, history_status=None):
         review["observing_eligible"] = review["observing_eligible"].astype(bool)
         return review, review.copy(), bins, pd.DataFrame(colour_rows)
     selected = ranked_provisional(review)
-    review.loc[selected.index, "rank"] = np.arange(1, len(selected) + 1)
+    assessed = selected[selected.rank_state.ne("pending_history")]
+    review.loc[assessed.index, "rank"] = np.arange(1, len(assessed) + 1)
+    if len(assessed):
+        review.loc[assessed.index, "merit"] = (len(assessed) - np.arange(len(assessed))) / len(assessed)
     top = review.loc[selected.head(r["top_n"]).index].copy()
     return review, top, bins, pd.DataFrame(colour_rows)
 
@@ -1458,7 +1639,10 @@ def empty_candidates():
     return pd.DataFrame(columns=CANDIDATE_COLUMNS)
 
 def build_lasair_query(survey, cfg, end_mjd_utc, extended=False):
-    """Use broker-managed joins. Do not join TNS: unnamed transients must survive."""
+    """Apply requested TNS membership before the discovery row cap.
+
+    Broker links only prefilter; final identities are checked by sky position.
+    """
     survey = survey.upper()
     end = Time(end_mjd_utc, format="mjd", scale="utc")
     start = Time(end_mjd_utc-cfg.lookback_days, format="mjd", scale="utc")
@@ -1515,7 +1699,15 @@ def build_lasair_query(survey, cfg, end_mjd_utc, extended=False):
         conditions.append(f"(sherlock_classifications.classification IS NULL OR sherlock_classifications.classification NOT IN ({classes}))")
     if not cfg.include_agn:
         conditions.append("(sherlock_classifications.classification IS NULL OR sherlock_classifications.classification <> 'AGN')")
-    return {"selected":",\n".join(selected), "tables":"objects,sherlock_classifications",
+    tables = "objects,sherlock_classifications"
+    if getattr(cfg, "tns_mode", "all") == "reported":
+        if survey == "LSST":
+            conditions.append("objects.tns_name IS NOT NULL AND objects.tns_name <> ''")
+        else:
+            tables += ",crossmatch_tns"
+            selected += ["crossmatch_tns.tns_name AS tns_name", "crossmatch_tns.tns_prefix AS tns_prefix", "crossmatch_tns.type AS tns_type"]
+            conditions.append("crossmatch_tns.tns_name IS NOT NULL AND crossmatch_tns.tns_name <> ''")
+    return {"selected":"DISTINCT " + ",\n".join(selected), "tables":tables,
         "conditions":"\nAND ".join(conditions)+"\nORDER BY "+order}
 
 def normalise_candidates(rows, survey):
@@ -1722,12 +1914,195 @@ class BoundedLasair(LasairClient):
             return None, False
 
 
+def parse_alerce_lsst(payload, key):
+    """ALeRCE retains Rubin psfFlux in nJy and mjd in TAI.
+
+    The time mapping was checked against 15 identical native Lasair visits;
+    mjd equals midpointMjdTai, so the same TAI-to-UTC conversion is required.
+    """
+    if not isinstance(payload, dict) or "detections" not in payload:
+        raise AccessError("Unrecognised ALeRCE LSST light-curve schema")
+    transformed = {"diaSourcesList": [], "diaForcedSourcesList": []}
+    for name, destination in (("detections", "diaSourcesList"), ("forced_photometry", "diaForcedSourcesList")):
+        for source in payload.get(name, []) or []:
+            mapping = source.get("band_map", {"6": "u", "1": "g", "2": "r", "3": "i", "4": "z", "5": "y"})
+            band = mapping.get(str(source.get("band")), source.get("band"))
+            if band not in list("ugrizy") or source.get("mjd") is None or "psfFlux" not in source or "psfFluxErr" not in source:
+                raise AccessError("ALeRCE LSST row lacks documented band/time/difference flux")
+            transformed[destination].append({**source, "band": band,
+                "midpointMjdTai": source["mjd"],
+                "diaSourceId" if name == "detections" else "diaForcedSourceId": source.get("measurement_id", "")})
+    return parse_lsst(transformed, key, broker="ALeRCE")
+
+
+def alerce_histories(native, canonical, aliases, runtime, as_of):
+    """Fetch the eligible cohort, not an arbitrary first-60 sample.
+
+    Public ALeRCE requests are paced, cached and bounded by the run deadline.
+    Missing/stale objects remain explicit and can fall back to native Lasair.
+    """
+    options = runtime.config["alerce"]
+    if not options["enabled"]:
+        return empty_photometry(), pd.DataFrame(), set()
+    eligible = {r["object_key"] for r in canonical.to_dict("records") if not context_reasons(r, runtime.config)}
+    targets = [r for r in native.to_dict("records") if r["survey"] in ENDPOINTS and aliases[r["object_key"]] in eligible]
+    folder = runtime.cache / "alerce_histories"
+    folder.mkdir(parents=True, exist_ok=True)
+    blocked, guard = set(), threading.Lock()
+    pacing = {"next": time.monotonic()}
+    records, statuses, complete = [], [], set()
+    def obtain(row):
+        survey, oid, native_key = row["survey"], str(row["object_id"]), row["object_key"]
+        canonical_key = aliases[native_key]
+        path = folder / (hashlib.sha256(native_key.encode()).hexdigest() + ".json")
+        saved, cached, payload, state = None, False, None, "failed"
+        try:
+            if path.exists():
+                saved = json.loads(path.read_text())
+                fetched = utc_cutoff(saved["fetched_utc"])
+                fresh = (time.time() - path.stat().st_mtime < options["cache_hours"] * 3600 and
+                         (not np.isfinite(number(row.get("last_mjd"))) or number(row.get("last_mjd")) <= fetched + 1 / 86400))
+                if fresh:
+                    payload, cached = saved["payload"], True
+            if payload is None:
+                with guard:
+                    limited = survey in blocked
+                if limited:
+                    raise BudgetExceeded("ALeRCE provider deferred after a rate limit")
+                runtime.check_time()
+                with guard:
+                    delay = max(0., pacing["next"] - time.monotonic())
+                    pacing["next"] = max(pacing["next"], time.monotonic()) + options["min_interval_seconds"]
+                if delay:
+                    time.sleep(delay)
+                runtime.check_time()
+                if survey == "ZTF":
+                    url, params = "https://api.alerce.online/ztf/v1/objects/" + quote(oid, safe="") + "/lightcurve", None
+                else:
+                    url, params = "https://api-lsst.alerce.online/lightcurve_api/lightcurve", {"survey_id": "lsst", "oid": oid}
+                response = requests.get(url, params=params, timeout=min(20, runtime.config["runtime"]["timeout_seconds"]), allow_redirects=False)
+                if response.status_code == 429:
+                    with guard:
+                        blocked.add(survey)
+                    raise BudgetExceeded("ALeRCE rate limited; remaining objects deferred")
+                if response.status_code != 200:
+                    raise AccessError(f"ALeRCE light curve HTTP {response.status_code}")
+                payload = response.json()
+                # Save successful raw data; parsing failures remain diagnosable.
+                json_file(path, {"native_key": native_key, "fetched_utc": datetime.now(timezone.utc).isoformat(), "payload": payload})
+            state = "cached" if cached else "ok"
+        except (requests.RequestException, AccessError, ValueError, OSError, KeyError) as exc:
+            if saved is not None:
+                payload, state = saved.get("payload"), "cached_stale"
+            else:
+                return empty_photometry(), {"object_key": canonical_key, "native_key": native_key,
+                    "provider": "ALeRCE", "status": "deferred" if isinstance(exc, BudgetExceeded) else "failed",
+                    "points": 0, "detail": type(exc).__name__}, False
+        try:
+            # Keep the raw full history cached, but avoid converting years of
+            # measurements that cannot contribute to this run's features.
+            if survey == "LSST" and isinstance(payload, dict):
+                lower, upper = Time([as_of - options["lookback_days"], as_of], format="mjd", scale="utc").tai.mjd
+                payload = {**payload, **{name: [point for point in payload.get(name, []) or []
+                    if lower <= number(point.get("mjd")) <= upper] for name in ("detections", "forced_photometry")}}
+            elif survey == "ZTF" and isinstance(payload, dict):
+                payload = {**payload, **{name: [point for point in payload.get(name, []) or []
+                    if as_of - options["lookback_days"] <= number(point.get("mjd"), number(point.get("jd")) - 2400000.5) <= as_of]
+                    for name in ("detections", "non_detections")}}
+            data = parse_alerce_lsst(payload, canonical_key) if survey == "LSST" else parse_ztf(payload, canonical_key, broker="ALeRCE")
+            data["origin_object_id"] = oid
+            data = data[data.mjd.between(as_of - options["lookback_days"], as_of)].copy()
+            latest = float(data.mjd.max()) if len(data) else np.nan
+            lag = number(row.get("last_mjd")) - latest
+            is_complete = state != "cached_stale" and len(data) > 0 and (not np.isfinite(lag) or lag <= options["max_lag_days"])
+            if np.isfinite(lag) and lag > options["max_lag_days"]:
+                state = "cached_stale"
+            return data, {"object_key": canonical_key, "native_key": native_key, "provider": "ALeRCE",
+                          "status": state if len(data) else "empty", "points": len(data),
+                          "latest_mjd": latest, "broker_lag_days": lag, "detail": ""}, is_complete
+        except (AccessError, ValueError, TypeError, KeyError):
+            return empty_photometry(), {"object_key": canonical_key, "native_key": native_key,
+                "provider": "ALeRCE", "status": "schema_failed", "points": 0, "detail": "Unsupported light-curve schema"}, False
+    submitted = 0
+    iterator = iter(targets)
+    pending = {}
+    exhausted = False
+    deadline = min(time.monotonic() + options["max_seconds"],
+                   runtime.started + runtime.config["runtime"]["max_runtime_seconds"] - 240.)
+    with ThreadPoolExecutor(max_workers=options["workers"]) as executor:
+        while pending or not exhausted:
+            while not exhausted and len(pending) < options["workers"]:
+                try:
+                    runtime.check_time()
+                    if time.monotonic() >= deadline:
+                        raise BudgetExceeded("History-stage allowance exhausted; reserve time for ML and ATLAS")
+                    if submitted >= options["max_requests"]:
+                        raise BudgetExceeded("ALeRCE request cap reached")
+                    row = next(iterator)
+                except (StopIteration, BudgetExceeded):
+                    exhausted = True
+                    break
+                pending[executor.submit(obtain, row)] = row
+                submitted += 1
+            if not pending:
+                break
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                row = pending.pop(future)
+                data, status, covered = future.result()
+                statuses.append(status)
+                if len(data):
+                    records.append(data)
+                if covered:
+                    complete.add(row["object_key"])
+            if len(statuses) and len(statuses) % 50 < options["workers"]:
+                LOG.info("History retrieval: %s/%s native counterparts checked through ALeRCE", len(statuses), len(targets))
+    runtime.events.append({"stage": "ALeRCE histories", "eligible_native_counterparts": len(targets),
+        "checked": len(statuses), "covered": len(complete), "rate_limit_surveys": sorted(blocked)})
+    LOG.info("History retrieval: %s/%s native counterparts checked; %s covered through ALeRCE", len(statuses), len(targets), len(complete))
+    return (clean_photometry(pd.concat(records, ignore_index=True)) if records else empty_photometry(),
+            pd.DataFrame(statuses), complete)
+
+
+def prefetch_ztf_batches(native, aliases, chosen_keys, public_complete, client, runtime):
+    """Documented objects endpoint: ten native ZTF objects per request."""
+    needed = []
+    for row in native.to_dict("records"):
+        if row["survey"] != "ZTF" or aliases[row["object_key"]] not in chosen_keys or row["object_key"] in public_complete:
+            continue
+        _, fresh = client.cached_object(str(row["object_id"]), number(row.get("last_mjd")))
+        if not fresh:
+            needed.append(str(row["object_id"]))
+    size = runtime.config["discovery"]["history_batch_size"]
+    for first in range(0, len(needed), size):
+        ids = needed[first:first + size]
+        try:
+            payload = client.request("objects", {"objectIds": ",".join(ids), "lasair_added": "True", "lite": "False"}, refresh=True)
+            if not isinstance(payload, list):
+                raise AccessError("Unsupported Lasair batch response")
+            for item in payload:
+                oid = text_id(item.get("objectId")) if isinstance(item, dict) else ""
+                if oid not in ids or "candidates" not in item:
+                    raise AccessError("Lasair batch contains an unexpected object or schema")
+                parameters = {"objectId": oid, "lasair_added": "True", "lite": "False"}
+                key = hashlib.sha256(json.dumps([client.base, "object", parameters], sort_keys=True).encode()).hexdigest()
+                json_file(client.cache / (key + ".json"), {"fetched_utc": Time.now().utc.isot + "Z", "parameters": parameters, "payload": item})
+        except BudgetExceeded as exc:
+            runtime.issue("ZTF batch histories", exc)
+            return False
+        except (AccessError, ValueError, KeyError):
+            runtime.issue("ZTF batch histories", "Batch endpoint unavailable; using bounded individual fallback")
+            break
+    return True
+
+
 def search_namespace(config):
     c, d = config["cuts"], config["discovery"]
     return SimpleNamespace(lookback_days=d["lookback_days"], mag_limit=d["mag_limit"],
         min_detections=c["min_detections"], nuclear_radius_arcsec=c["nuclear_radius_arcsec"],
         sherlock_classes=c["sherlock_classes"], exclude_sherlock_classes=["VS", "AGN"] if not c["include_agn"] else ["VS"],
-        include_agn=c["include_agn"], end_exclusive=True, historical_search=False, selection_mode="latest_alert")
+        include_agn=c["include_agn"], end_exclusive=True, historical_search=False, selection_mode="latest_alert",
+        tns_mode=d["tns_mode"])
 
 
 def download_tns(runtime, root, as_of):
@@ -1767,7 +2142,8 @@ def download_tns(runtime, root, as_of):
         table = read_tns_staged(temporary)
         if expected_date and not str(table.attrs.get("staged_timestamp", "")).startswith(expected_date):
             temporary.unlink(missing_ok=True)
-            raise AccessError("TNS snapshot has an unexpected date")
+            actual = str(table.attrs.get("staged_timestamp", ""))[:160]
+            raise AccessError(f"TNS snapshot {url.rsplit('/', 1)[-1]}: expected {expected_date}, received header {actual!r}")
         temporary.replace(path)
         return table
     date = now.strftime("%Y-%m-%d")
@@ -1839,7 +2215,8 @@ def attach_tns(candidates, catalogue, radius, runtime):
         existing = safe_name(d.iloc[i].get("tns_name", ""))
         if existing and existing != entry.tns_name:
             d.loc[d.index[i], "identity_ambiguous"] = True
-            runtime.issue("TNS association", "Conflicting TNS name and sky position")
+            separation = targets[i].separation(cats[indices[0]]).arcsec
+            runtime.issue("TNS association", f"{d.iloc[i].object_key}: broker name {existing}, positional TNS name {entry.tns_name}, separation {separation:.3f} arcsec; flagged ambiguous")
             continue
         for col in ("tns_name", "tns_prefix", "tns_type"):
             d.loc[d.index[i], col] = str(entry[col] or "")
@@ -1847,7 +2224,9 @@ def attach_tns(candidates, catalogue, radius, runtime):
 
 
 def counterpart_query(survey, seeds, config, as_of):
-    q = build_lasair_query(survey, search_namespace(config), as_of)
+    namespace = search_namespace(config)
+    namespace.tns_mode = "all"
+    q = build_lasair_query(survey, namespace, as_of)
     ra_col, dec_col = ("objects.ra", "objects.decl") if survey == "LSST" else ("objects.ramean", "objects.decmean")
     radius = config["discovery"]["crossmatch_radius_arcsec"] / 3600
     boxes = []
@@ -2000,8 +2379,16 @@ def live_data(config, root, runtime, as_of):
     native_candidates = attach_tns(native_candidates, catalogue, discovery["crossmatch_radius_arcsec"], runtime)
     canonical, aliases = canonicalize(native_candidates, discovery["crossmatch_radius_arcsec"])
     canonical = add_context(canonical, config, root)
+    canonical["ml_status"], canonical["ml_probabilities"] = "not_requested", "[]"
     chosen_keys = {aliases[str(k)] for k in search_seeds.object_key if str(k) in aliases}
     histories, status, reports, blocked = [], [], [], set()
+    public_data, public_status, public_complete = alerce_histories(native_candidates, canonical, aliases, runtime, as_of)
+    if len(public_data):
+        histories.append(public_data)
+    if len(public_status):
+        status.extend(public_status.to_dict("records"))
+    if "ZTF" in clients and not prefetch_ztf_batches(native_candidates, aliases, chosen_keys, public_complete, clients["ZTF"], runtime):
+        blocked.add("ZTF")
     now = time.time()
     for key in search_seeds.object_key:
         progress[str(key)] = {**progress.get(str(key), {}), "last_attempt": now}
@@ -2013,10 +2400,12 @@ def live_data(config, root, runtime, as_of):
         client = clients[survey]
         cached, fresh = client.cached_object(str(row["object_id"]), number(row.get("last_mjd")))
         selected = canonical_key in chosen_keys
+        if row["object_key"] in public_complete and cached is None:
+            continue
         if not selected and cached is None:
             continue
         payload, state = cached, "cached" if fresh else "cached_stale" if cached is not None else "deferred"
-        if selected and not fresh and survey not in blocked:
+        if selected and not fresh and survey not in blocked and row["object_key"] not in public_complete:
             try:
                 payload = client.object(str(row["object_id"]), refresh=True)
                 state = "ok"
@@ -2045,6 +2434,9 @@ def live_data(config, root, runtime, as_of):
             status.append({"object_key": canonical_key, "native_key": row["object_key"], "status": "failed", "points": 0})
     json_file(runtime.cache / "history_progress.json", progress)
     if config["tns"]["photometry"]:
+        native_data = clean_photometry(pd.concat(histories, ignore_index=True)) if histories else empty_photometry()
+        preliminary, _, _, _ = evaluate(canonical, native_data, config, as_of, pd.DataFrame(status))
+        tns_priority = set(ranked_provisional(preliminary).head(config["tns"]["max_new_objects"]).object_key)
         tns_blocked = False
         tns_cache = runtime.cache / "tns_objects"
         for idx, row in canonical.iterrows():
@@ -2052,7 +2444,7 @@ def live_data(config, root, runtime, as_of):
             if not name or not re.fullmatch(r"\d{4}[A-Za-z]+", str(name)):
                 continue
             saved_path = tns_cache / (str(name) + ".json")
-            selected = row.object_key in chosen_keys
+            selected = row.object_key in tns_priority
             payload, tns_state = None, "cached"
             if saved_path.exists():
                 try:
@@ -2073,8 +2465,8 @@ def live_data(config, root, runtime, as_of):
                         tns_blocked = True
                     tns_state = "cached_stale" if payload is not None else "deferred" if tns_blocked else "failed"
             if payload is None:
-                if selected:
-                    status.append({"object_key": row.object_key, "native_key": "TNS:" + name, "status": tns_state if tns_state != "cached" else "deferred", "points": 0})
+                status.append({"object_key": row.object_key, "native_key": "TNS:" + name,
+                               "provider": "TNS", "status": (tns_state if tns_state != "cached" else "deferred") if selected else "not_requested", "points": 0})
                 continue
             try:
                 pos = SkyCoord(float(payload["radeg"]) * u.deg, float(payload["decdeg"]) * u.deg)
@@ -2088,11 +2480,17 @@ def live_data(config, root, runtime, as_of):
                 data, raw_reports = parse_tns_reports(payload, row.object_key, config)
                 histories.append(data)
                 reports.extend(raw_reports)
-                status.append({"object_key": row.object_key, "native_key": "TNS:" + name, "status": tns_state, "points": len(data)})
+                status.append({"object_key": row.object_key, "native_key": "TNS:" + name, "provider": "TNS", "status": tns_state, "points": len(data)})
             except (AccessError, ValueError, KeyError) as exc:
                 runtime.issue("TNS photometry", exc)
     canonical = add_context(canonical, config, root)
     data = clean_photometry(pd.concat(histories, ignore_index=True)) if histories else empty_photometry()
+    eligible = canonical[canonical.apply(lambda row: not context_reasons(row.to_dict(), config), axis=1)] if len(canonical) else canonical
+    covered = set(data.object_key) if len(data) else set()
+    missing = len(eligible[~eligible.object_key.isin(covered)])
+    LOG.info("History coverage: %s/%s eligible objects have retrieved photometry; %s remain pending", len(eligible) - missing, len(eligible), missing)
+    if missing:
+        runtime.issue("history coverage", f"{missing} eligible objects have no retrieved photometry; pending, not rejected")
     for survey, client in clients.items():
         runtime.events.append({"stage": "api_usage", "survey": survey, "new_http_calls": client.calls,
                                "cache_hits": sum(x.get("cached", False) for x in client.audit)})
@@ -2233,26 +2631,31 @@ def target_table(top, bins, config, observing_mjd):
 
 
 def export_run(folder, review, top, bins, photometry, colours, reports, history_status, atlas_status,
-               config, runtime, started, mode, as_of, publish=False, ml_probabilities=None, ml_status=None):
+               config, runtime, started, mode, as_of, publish=False, ml_probabilities=None, ml_status=None,
+               pre_atlas=None):
     as_of = float(as_of)
     name = config["selector"]["name"]
     stamp = folder.name
     stem = name + "_" + stamp
     observed = float(Time(datetime.now(timezone.utc)).mjd)
     observing = observing_top(review, config)
+    review = review.copy()
+    review["observing_rank"] = review.object_key.map(observing.set_index("object_key")["rank"])
     provisional = ranked_provisional(review)
     targets, bandpasses = target_table(observing, bins, config, as_of if mode == "replay" else observed)
-    if ml_probabilities is None:
-        probabilities = []
-        for row in review.to_dict("records"):
-            payload = row.get("ml_probabilities", "[]")
-            try:
-                records = json.loads(payload) if isinstance(payload, str) else payload
-            except (ValueError, TypeError):
-                records = []
-            if isinstance(records, list):
-                probabilities.extend({**record, "object_key": row["object_key"]} for record in records if isinstance(record, dict))
-        ml_probabilities = pd.DataFrame(probabilities)
+    # Include carried probabilities as well as lookups made during this run.
+    # A refresh may perform no new ML requests for an already checked candidate.
+    probabilities = []
+    for row in review.to_dict("records"):
+        payload = row.get("ml_probabilities", "[]")
+        try:
+            records = json.loads(payload) if isinstance(payload, str) else payload
+        except (ValueError, TypeError):
+            records = []
+        if isinstance(records, list):
+            probabilities.extend({**record, "object_key": row["object_key"]} for record in records if isinstance(record, dict))
+    carried_probabilities = pd.DataFrame(probabilities)
+    ml_probabilities = pd.concat([carried_probabilities, ml_probabilities], ignore_index=True).drop_duplicates() if ml_probabilities is not None else carried_probabilities
     if ml_status is None:
         ml_status = review[[c for c in ("object_key", "ml_status", "ml_veto", "ml_veto_detail") if c in review]].copy()
     paths = {}
@@ -2269,9 +2672,11 @@ def export_run(folder, review, top, bins, photometry, colours, reports, history_
         for series in json.loads(row.get("trend_series", "[]")):
             series_rows.append({"object_key": row["object_key"], **series})
     series_table = pd.DataFrame(series_rows) if series_rows else pd.DataFrame(columns=["object_key", "fit_series", "trend"])
-    for label, table in (("ranked_candidates", top), ("provisional_candidates", provisional), ("observing_candidates", observing),
+    for label, table in (("ranked_candidates", observing), ("pre_atlas_ranked_candidates", pre_atlas if pre_atlas is not None else top),
+                         ("provisional_candidates", provisional), ("observing_candidates", observing),
                          ("atlas_enriched_candidates", provisional[provisional.atlas_points.gt(0)] if "atlas_points" in provisional else provisional.iloc[:0]),
                          ("candidate_audit", review), ("combined_photometry", photometry),
+                         ("classification_conflicts", review[review.classification_conflict.ne("")] if "classification_conflict" in review else review.iloc[:0]),
                          ("nightly_bins", bins), ("colour_measurements", colours), ("tns_reports", reports),
                          ("history_status", history_status), ("atlas_status", atlas_status),
                          ("trend_series", series_table), ("ml_probabilities", ml_probabilities), ("ml_status", ml_status),
@@ -2287,7 +2692,7 @@ def export_run(folder, review, top, bins, photometry, colours, reports, history_
     if mode != "live":
         publication_issues.append("Offline replay of saved observations; not a current live run" if mode == "replay" else "Synthetic demo run")
     if any(event.get("stage") == "ATLAS_refresh" for event in runtime.events):
-        publication_issues.append("ATLAS-only refresh reused earlier discovery and TNS classifications")
+        publication_issues.append("ATLAS refresh reused earlier discovery and TNS classifications")
     if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", selector["repo"]):
         publication_issues.append("Real GitHub repository URL has not been configured")
     if not config["observing"]["ir_policy_confirmed"]:
@@ -2320,6 +2725,9 @@ def export_run(folder, review, top, bins, photometry, colours, reports, history_
     atomic_text(meta_path, yaml.safe_dump(meta, sort_keys=False, allow_unicode=True))
     summary = {"candidate_records": len(review), "selected": int(review.selected.sum()) if len(review) else 0,
                "provisional_candidates": len(provisional), "ranked_preview": len(top), "observing_targets": len(observing),
+               "assessed_ranked_candidates": int(review["rank"].notna().sum()) if len(review) else 0,
+               "pending_histories": int(review.rank_state.eq("pending_history").sum()) if len(review) and "rank_state" in review else 0,
+               "atlas_results_incorporated": bool(review.atlas_points.gt(0).any()) if len(review) and "atlas_points" in review else False,
                "rejection_counts": {str(k): int(v) for k, v in review.loc[~review.selected, "reasons"].value_counts().items()} if len(review) else {},
                "brightness_counts": {str(k): int(v) for k, v in provisional.observing_reasons.value_counts().items()} if len(provisional) else {},
                "trend_counts": {str(k): int(v) for k, v in review.trend.value_counts().items()} if "trend" in review else {},
@@ -2353,7 +2761,7 @@ def demo_data(config, as_of):
             for band in ("g", "r"):
                 for age in (12., 9., 6., 3., 1., .2):
                     t = as_of - age + (0.03 if band == "r" else 0.)
-                    colour = .6 if i == 38 else -.15
+                    colour = .9 if i == 38 else -.15
                     mag = 18.8 + rate * (as_of - t) + (0.2 if survey == "ZTF" else 0.) + (-colour if band == "r" else 0.)
                     mag += rng.normal(0, .004)
                     f = float(ab_to_ujy(mag))
@@ -2423,7 +2831,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["demo", "live", "replay"], default="live")
     parser.add_argument("--replay-run", help="Saved run directory for --mode replay; original UTC cutoff is reused")
-    parser.add_argument("--refresh-run", help="Reuse a saved run and collect ATLAS only; no new Lasair, TNS or ML requests")
+    parser.add_argument("--refresh-run", help="Reuse saved discovery, collect ready ATLAS results and rerank; ML may be checked for replacements")
     parser.add_argument("--config", default=str(Path(__file__).with_name("config.yaml")))
     parser.add_argument("--env-file", default=os.getenv("TDE_ENV_FILE", "~/TDE_private/credentials.env"))
     parser.add_argument("--output-root")
@@ -2475,9 +2883,10 @@ def main(argv=None):
                 candidates, photometry, histories, reports, _, previous = refreshed
                 runtime.issues.extend(previous.get("source_issues", []))
                 runtime.events.append({"stage": "ATLAS_refresh", "source_run": str(Path(args.refresh_run).resolve()),
-                                       "new_lasair_calls": 0, "new_tns_calls": 0, "new_ml_calls": 0})
+                                       "new_lasair_calls": 0, "new_tns_calls": 0})
             else:
                 candidates, photometry, histories, reports = live_data(config, root, runtime, as_of)
+            pre_atlas_photometry = photometry
             atlas = pd.DataFrame(columns=["object_key", "state", "detail"])
             if args.mode == "live" and config["atlas"]["enabled"]:
                 extra, atlas = atlas_histories(candidates, pd.DataFrame(), runtime, as_of, submit=False)
@@ -2485,15 +2894,29 @@ def main(argv=None):
                     photometry = clean_photometry(pd.concat([photometry, extra], ignore_index=True))
             review, top, bins, colours = evaluate(candidates, photometry, config, as_of, histories)
             ml_probabilities = ml_status = None
-            if args.mode == "live" and not refreshed:
-                candidates, ml_probabilities, ml_status = fetch_ml(candidates, review, runtime)
-                review, top, bins, colours = evaluate(candidates, photometry, config, as_of, histories)
+            if args.mode == "live":
+                candidates, review, top, bins, colours, ml_probabilities, ml_status = screen_shortlist_ml(
+                    candidates, photometry, histories, runtime, as_of)
+            baseline, pre_atlas, _, _ = evaluate(candidates, pre_atlas_photometry, config, as_of, histories)
+            baseline_ranks = baseline.set_index("object_key")["rank"]
+            if refreshed:
+                baseline_ranks = candidates.set_index("object_key")["rank"].map(number) if "rank" in candidates else baseline_ranks
+                if (Path(args.refresh_run) / "pre_atlas_ranked_candidates.csv").exists():
+                    pre_atlas = pd.read_csv(Path(args.refresh_run) / "pre_atlas_ranked_candidates.csv", dtype=str, keep_default_na=False)
             if args.mode == "live" and config["atlas"]["enabled"] and not refreshed:
-                _, submitted = atlas_histories(candidates, ranked_provisional(review), runtime, as_of, submit=True, collect=False)
+                atlas_pool = ranked_provisional(review)
+                if config["ml"]["enabled"]:
+                    atlas_pool = atlas_pool[~atlas_pool.ml_status.isin(["not_requested", "deferred", "deferred_time_budget"])]
+                _, submitted = atlas_histories(candidates, atlas_pool, runtime, as_of, submit=True, collect=False)
                 atlas = pd.concat([atlas, submitted], ignore_index=True)
+            review["pre_atlas_rank"] = review.object_key.map(baseline_ranks)
+            review["post_atlas_rank"] = review["rank"]
+            state_map = atlas.groupby("object_key").state.agg(lambda values: "; ".join(dict.fromkeys(values))) if len(atlas) else pd.Series(dtype=str)
+            review["atlas_state"] = review.object_key.map(state_map).fillna("not_requested")
+            top = ranked_provisional(review).head(config["ranking"]["top_n"]).copy()
             result = export_run(folder, review, top, bins, photometry, colours, reports, histories,
                                 atlas, config, runtime, started, args.mode, as_of, publish=args.publish,
-                                ml_probabilities=ml_probabilities, ml_status=ml_status)
+                                ml_probabilities=ml_probabilities, ml_status=ml_status, pre_atlas=pre_atlas)
         LOG.info("%s run: %s provisional candidates; %s observing targets (latest magnitude <= %s); outputs: %s",
                  args.mode, result["selection_summary"]["provisional_candidates"], result["targets"], config["cuts"]["mag_limit"], folder)
         LOG.info("Assessment counts: %s", result["selection_summary"]["assessment_counts"])
@@ -2502,7 +2925,7 @@ def main(argv=None):
         elif args.mode == "replay":
             LOG.info("Replayed saved observations at the original cutoff. No network requests or ATLAS jobs were made.")
         elif refreshed:
-            LOG.info("Refreshed ATLAS using saved candidates; no Lasair, TNS or ML requests or new ATLAS submissions.")
+            LOG.info("Refreshed ATLAS and reranked saved candidates; no new discovery, TNS requests or ATLAS submissions. ML lookups may check replacements.")
         if runtime.issues:
             LOG.warning("Input coverage incomplete: %s issues; see validation.json", len(runtime.issues))
         if args.publish and not result["collector_marker_written"]:
