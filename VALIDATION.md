@@ -1,6 +1,6 @@
-# Validation — v0.4.1
+# Validation — v0.4.2
 
-Checked 10 December 2026. **127 automated tests passed**; Python compilation,
+Checked 10 December 2026. **147 automated tests passed**; Python compilation,
 pyflakes, Bash syntax and Git whitespace checks passed. There is one harmless
 pandas FutureWarning in a mocked empty-TNS fixture. No new dependencies.
 
@@ -23,8 +23,9 @@ implementation failure, not evidence that all objects failed the science cuts.
   targets are exported**, the source warning remains visible and no
   Collector publication marker is written.
 - ML AGN, SN, NT, unknown and missing cases are retained for both LSST and ZTF.
-  VS and the specified QSO/YSO/blazar/CV/nova/variable classes above 0.5 are
-  rejected. Known TNS/Sherlock context remains a separate scientific check.
+  CV/nova, YSO, VS and stellar-variable classes strictly above 0.3 are
+  rejected; QSO/blazar classes retain the strict >0.5 threshold. Any selected
+  current full classifier may veto; an SN prediction does not override it. Known TNS/Sherlock context remains a separate scientific check.
 - TDE probability adds at most 0.01; absence of a TDE class is neutral.
   Older model versions and conditional taxonomy branches are not independent
   vetoes or TDE scores. Original probabilities and versions remain auditable.
@@ -59,3 +60,15 @@ An LSST object lacking a TDE probability remains eligible.
 No guarantee is made that every future run has 30 eligible targets. Missing
 source data remain flagged, and publication/Collector configuration still
 requires programme validation. No daily schedule is installed by this update.
+
+## v0.4.2 classifier regressions
+
+The latest full output of each available classifier family is checked, rather
+than only one preferred light-curve model. Superseded versions and conditional
+branches are not independent vetoes. Tests cover both surveys, strict 0.3 and
+0.5 boundaries, and conflicting SN/stellar predictions.
+
+Actual saved scores: 2018lvk is vetoed by ATAT CV/Nova 0.85174274 and BHRF
+CV/Nova 0.363448 despite stamp SN 0.99356526. 2026wlj is retained with its
+ATAT CV/Nova 0.24567196, as is 2026amfb. These checks use previously retrieved
+records; no new broker queries are required to assess cached probabilities.

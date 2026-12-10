@@ -1,13 +1,13 @@
-# Update and recover on Utah — v0.4.1
+# Update and recover on Utah — v0.4.2
 
-1. Extract the v0.4.1 update ZIP on your Mac and upload its extracted contents
+1. Extract the v0.4.2 update ZIP on your Mac and upload its extracted contents
    to the root of the existing GitHub repository. Commit the upload. In
    particular replace selector.py, config.yaml and run_utah.sh together.
 2. In the existing Utah project directory run this block once:
 
 ```bash
 git pull --ff-only &&
-.venv/bin/python -c 'import selector; assert selector.VERSION == "0.4.1", "Wrong version: stop"; print(selector.VERSION)' &&
+.venv/bin/python -c 'import selector; assert selector.VERSION == "0.4.2", "Wrong version: stop"; print(selector.VERSION)' &&
 TDE_RECOVER_RUN=20261210T104011_216486-0700 sbatch slurm_live.sbatch
 ```
 

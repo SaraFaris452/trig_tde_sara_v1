@@ -1,4 +1,4 @@
-# Sara's TDE selector — version 0.4.1
+# Sara's TDE selector — version 0.4.2
 
 Find TNS-reported nuclear transients active within the last 30 days using
 LSST/ZTF discovery and available calibrated TNS/LSST/ZTF/ATLAS photometry.
@@ -25,18 +25,25 @@ eligible targets and preserve the remaining provisional pool.
 ## Exact ML policy — both LSST and ZTF
 
 **Keep AGN, all SN classes, NT, unknown and missing/unavailable predictions.**
-Reject QSO/quasar, blazar/BL Lac, YSO, CV/nova and VS/stellar-variable predictions
-only when their selected model probability is strictly >0.5. Exactly 0.5 stays.
+Check the latest full output from **every available classifier**. Reject if
+any gives CV/nova, YSO, VS or another configured stellar-variable probability
+strictly **>0.3**. QSO/quasar and blazar/BL Lac use **>0.5**. Equality stays.
+An SN prediction never overrides a contaminant veto from another classifier.
 A TDE probability adds at most **0.01** to the score. No TDE class means zero
 bonus, not rejection or a reduction in base score.
 
-Use one preferred full light-curve model plus the latest available stamp model
-per native object; do not veto using obsolete versions or conditional taxonomy
-branches. Prefer ALeRCE's ZTF `lc_classifier_BHRF_forced_phot`, falling back to
-supported BHRF/ATAT beta or older full light-curve models. LSST uses the available
-Rubin stamp model. The LSST models actually retrieved during validation had
-AGN/SN/VS/asteroid/bogus classes and **no TDE class**. All raw model records and
-versions are retained; `ml_used_classifiers` identifies those assessed.
+Use the latest version within each classifier family and native source.
+ATAT, BHRF, older full light-curve and stamp model families all get a vote;
+there is no preferred-model shortcut. Beta/stable releases of the same BHRF
+family and dated Rubin stamp releases are consolidated to their latest version.
+Conditional taxonomy branches are not independent overall class probabilities.
+All raw model records are saved; `ml_used_classifiers` identifies those used.
+
+In saved responses, ATAT gives 2018lvk CV/Nova≈0.852 despite a stamp SN≈0.994:
+it is rejected. 2026wlj has ATAT CV/Nova≈0.246 and is retained at 0.3; a 0.2
+threshold would remove it. These are checks on the saved responses, not a
+claim that the thresholds establish astrophysical truth. LSST models without
+a TDE class remain eligible and receive no TDE bonus.
 
 **Pending ML never blocks the target export or ATLAS requests.** It is flagged.
 ML runs before optional new TNS photometry requests, which have a time limit;

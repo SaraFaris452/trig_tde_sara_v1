@@ -41,7 +41,7 @@ from astropy.time import Time
 from astropy.utils import iers
 from dotenv import load_dotenv
 iers.conf.auto_download = False
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 LOG = logging.getLogger("trig_tde_sara")
 ENDPOINTS = {"LSST": "https://api.lasair.lsst.ac.uk/api", "ZTF": "https://lasair-ztf.lsst.ac.uk/api"}
 DEFAULTS = {
@@ -74,6 +74,10 @@ DEFAULTS = {
     "tns": {"photometry": True, "trusted_difference_instruments": [], "band_map": {},
             "cache_hours": 24., "min_request_interval_seconds": 3., "max_new_objects": 30, "max_seconds": 90.},
     "ml": {"enabled": True, "max_targets": 240, "max_seconds": 90., "cache_hours": 24., "contaminant_probability": .5,
+           "stellar_probability": .3,
+           "stellar_classes": ["CV", "CV/Nova", "Nova", "YSO", "VS", "Star", "Stellar", "Variable", "Variable Star",
+                               "LPV", "Mira", "SR", "RRL", "RR Lyrae", "RRab", "RRc", "RRLab", "RRLc", "CEP", "Cepheid",
+                               "DSCT", "delta Scuti", "EA", "EB/EW", "ECL", "EB", "EW", "Periodic-Other", "RSCVn"],
            "contaminant_classes": ["QSO", "Quasar", "Blazar", "BL Lac", "CV", "CV/Nova", "Nova", "YSO",
                                    "VS", "Variable Star", "LPV", "Mira", "SR", "RRL", "RR Lyrae", "RRab", "RRc", "RRLab", "RRLc",
                                    "CEP", "Cepheid", "DSCT", "delta Scuti", "EA", "EB/EW", "ECL", "EB", "EW"],
@@ -176,6 +180,10 @@ def read_config(path=None):
         raise ValueError("Discovery magnitude limit must be at least the observing magnitude limit")
     if not 0 <= config["ml"]["contaminant_probability"] <= 1:
         raise ValueError("ML probability threshold must lie between zero and one")
+    if not 0 <= config["ml"]["stellar_probability"] <= 1:
+        raise ValueError("ML stellar probability threshold must lie between zero and one")
+    if not isinstance(config["ml"]["stellar_classes"], list):
+        raise ValueError("ML stellar_classes must be a list")
     if not isinstance(config["ml"]["contaminant_classes"], list):
         raise ValueError("ML contaminant_classes must be a list")
     o = config["observing"]
@@ -631,31 +639,33 @@ def add_context(candidates, config, root):
 
 
 def selected_ml_records(records, config):
-    """Use a preferred full light-curve model and latest stamp model per source.
+    """Check every available full classifier's latest version per source.
 
     Keep all raw probabilities in the audit. Conditional taxonomy branches and
     superseded model versions do not independently veto or boost a target.
     """
     grouped = defaultdict(list)
     for record in records:
-        if isinstance(record, dict):
-            grouped[str(record.get("native_key") or record.get("survey") or "unspecified")].append(record)
+        if not isinstance(record, dict):
+            continue
+        model = str(record.get("classifier_name", record.get("classifier", "")))
+        family = model.casefold().replace("(beta)", "").strip()
+        if family.endswith(("_top", "_transient", "_stochastic", "_periodic")):
+            continue
+        # Dated Rubin stamp releases and beta/stable BHRF releases are versions
+        # of their own family. ATAT, BHRF and stamp classifiers remain separate.
+        family = re.sub(r"(_rubin_beta)_20\d{6}$", r"\1", family)
+        source = str(record.get("native_key") or record.get("survey") or "unspecified")
+        grouped[(source, family)].append(record)
     chosen = []
     for group in grouped.values():
-        picked = []
-        for option in ("lightcurve_classifier_priority", "stamp_classifier_priority"):
-            for model in config["ml"][option]:
-                matches = [r for r in group if r.get("classifier_name", r.get("classifier")) == model]
-                if matches:
-                    version = lambda r: tuple(int(n) for n in re.findall(r"\d+", str(r.get("classifier_version", ""))))
-                    newest = max(version(r) for r in matches)
-                    picked.extend(r for r in matches if version(r) == newest)
-                    break
-        if not picked:
-            # Explicit locally supplied classifiers retain their named records;
-            # branch-only probabilities cannot be treated as overall scores.
-            picked = [r for r in group if not str(r.get("classifier_name", "")).endswith(("_top", "_transient", "_stochastic", "_periodic"))]
-        chosen.extend(picked)
+        def version(record):
+            numbers = tuple(int(n) for n in re.findall(r"\d+", str(record.get("classifier_version", ""))))
+            model = str(record.get("classifier_name", record.get("classifier", "")))
+            stable = "beta" not in (model + str(record.get("classifier_version", ""))).casefold()
+            return numbers, stable
+        newest = max(version(record) for record in group)
+        chosen.extend(record for record in group if version(record) == newest)
     return chosen
 
 
@@ -669,6 +679,7 @@ def ml_assessment(target, config):
     records = records if isinstance(records, list) else []
     normalise = lambda value: re.sub(r"[^A-Z0-9]", "", str(value).upper())
     contaminants = {normalise(x) for x in config["ml"]["contaminant_classes"]}
+    stellar = {normalise(x) for x in config["ml"]["stellar_classes"]}
     rejected, usable, tde = [], [], []
     for record in selected_ml_records(records, config):
         if not isinstance(record, dict):
@@ -682,8 +693,9 @@ def ml_assessment(target, config):
         usable.append(record)
         name = normalise(label)
         protected = name in {"AGN", "NT", "UNKNOWN", "UNCLASSIFIED"} or name.startswith("SN") or name.startswith("SLSN")
-        if not protected and name in contaminants and probability > config["ml"]["contaminant_probability"]:
-            rejected.append(f"{label}={probability:.3f} ({classifier}, {record.get('classifier_version', 'version unavailable')})")
+        threshold = config["ml"]["stellar_probability"] if name in stellar else config["ml"]["contaminant_probability"]
+        if not protected and name in contaminants | stellar and probability > threshold:
+            rejected.append(f"{label}={probability:.3f} >{threshold:.3f} ({classifier}, {record.get('classifier_version', 'version unavailable')})")
         if name in {"TDE", "TIDALDISRUPTIONEVENT"}:
             tde.append(probability)
     return {"ml_veto": bool(rejected), "ml_veto_detail": "; ".join(rejected),

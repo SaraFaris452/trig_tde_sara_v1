@@ -1,10 +1,10 @@
-# ML AGN/SN/NT/missing retained; reject specified non-AGN contaminants >0.5; no E+A/EP ranking.
+# Any latest full classifier may veto: stellar >0.3, QSO/blazar >0.5. ML AGN/SN/NT/missing retained.
 selector:
   name: trig_tde_sara
   owner: Sara Faris
   chpc_username: u6080952
   repo: https://github.com/SaraFaris452/trig_tde_sara_v1
-  tag: 0.4.1
+  tag: 0.4.2
   mode: singular
 discovery:
   lookback_days: 30.0
@@ -154,6 +154,37 @@ ml:
   - RRLab
   - RRLc
   max_seconds: 90.0
+  stellar_probability: 0.3
+  stellar_classes:
+  - CV
+  - CV/Nova
+  - Nova
+  - YSO
+  - VS
+  - Star
+  - Stellar
+  - Variable
+  - Variable Star
+  - LPV
+  - Mira
+  - SR
+  - RRL
+  - RR Lyrae
+  - RRab
+  - RRc
+  - RRLab
+  - RRLc
+  - CEP
+  - Cepheid
+  - DSCT
+  - delta Scuti
+  - EA
+  - EB/EW
+  - ECL
+  - EB
+  - EW
+  - Periodic-Other
+  - RSCVn
 alerce:
   enabled: true
   lookback_days: 120.0

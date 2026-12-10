@@ -1200,3 +1200,40 @@ def test_saved_run_recovery_avoids_discovery_reuses_cutoff_and_requests_only_top
     assert len(ranked)==30 and ranked.ml_veto.eq(False).all()
     assert validation['events'][0]['stage']=='saved_run_recovery'
     assert not validation['collector_marker_written']
+
+
+def test_2018lvk_atat_cv_veto_wins_over_stamp_sn_and_weak_bhrf_cv(config):
+    records=[dict(classifier_name='stamp_classifier_2025_beta',classifier_version='2.1.1_beta',class_name='SN',probability=.99356526,survey='ZTF'),
+             dict(classifier_name='lc_classifier_BHRF_forced_phot',classifier_version='2.1.0',class_name='CV/Nova',probability=.363448,survey='ZTF'),
+             dict(classifier_name='LC_classifier_ATAT_forced_phot(beta)',classifier_version='1.0.0',class_name='CV/Nova',probability=.85174274,survey='ZTF')]
+    # Even the former 0.5 threshold must reject this independent ATAT result.
+    config['ml']['stellar_probability']=.5
+    result=s.ml_assessment(dict(ml_probabilities=json.dumps(records)),config)
+    assert result['ml_veto'] and 'ATAT' in result['ml_veto_detail']
+    assert len(json.loads(result['ml_used_classifiers']))==3
+
+
+@pytest.mark.parametrize('survey',['LSST','ZTF'])
+@pytest.mark.parametrize('label',['VS','CV','CV/Nova','Nova','YSO','Periodic-Other','RSCVn'])
+def test_stellar_threshold_is_strictly_point_three_for_both_surveys(config,survey,label):
+    def assess(probability):
+        records=[dict(classifier_name='test_model',classifier_version='1',class_name=label,probability=probability,survey=survey)]
+        return s.ml_assessment(dict(ml_probabilities=json.dumps(records)),config)
+    assert not assess(.3)['ml_veto']
+    assert assess(.300001)['ml_veto']
+
+
+@pytest.mark.parametrize('label',['QSO','Quasar','Blazar','BL Lac'])
+def test_qso_blazar_threshold_stays_strictly_point_five(config,label):
+    def assess(probability):
+        return s.ml_assessment(dict(ml_probabilities=json.dumps([dict(classifier_name='test_model',class_name=label,probability=probability)])),config)
+    assert not assess(.5)['ml_veto']
+    assert assess(.500001)['ml_veto']
+
+
+def test_2026wlj_saved_atat_cv_score_is_kept_at_point_three(config):
+    records=[dict(classifier_name='LC_classifier_ATAT_forced_phot(beta)',classifier_version='1.0.0',class_name='CV/Nova',probability=.24567196,survey='ZTF'),
+             dict(classifier_name='stamp_classifier_rubin_beta',classifier_version='201',class_name='AGN',probability=.77,survey='LSST')]
+    assert not s.ml_assessment(dict(ml_probabilities=json.dumps(records)),config)['ml_veto']
+    config['ml']['stellar_probability']=.2
+    assert s.ml_assessment(dict(ml_probabilities=json.dumps(records)),config)['ml_veto']
