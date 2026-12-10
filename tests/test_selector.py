@@ -312,6 +312,147 @@ def test_last_non_detection_supersedes_previous_rise(config):
     assert fit["trend"] == "insufficient"
 
 
+def curved_lightcurve(ages, quadratic=.02, error_mag=.01):
+    data = lightcurve(ages=ages)
+    age = ASOF - data.mjd.to_numpy()
+    flux = s.ab_to_ujy(19. + .03 * age + quadratic * age ** 2)
+    data["flux_ujy"] = flux
+    data["fluxerr_ujy"] = flux * np.log(10) / 2.5 * error_mag
+    return data
+
+
+def test_curved_observed_rise_survives_poor_linear_rate_fit(config):
+    data = curved_lightcurve((5.5, 3., .2), error_mag=.001)
+    fit = s.joint_trend(s.nightly_bins(data, config, ASOF), config, ASOF)
+    assert fit["trend"] == "rising"
+    assert fit["rate_fit_order"] == 1
+    assert fit["trend_chi2"] > config["cuts"]["max_reduced_chi2"]
+    assert "poor_rate_fit" in fit["fit_flags"]
+
+
+def test_well_sampled_quadratic_reports_average_and_endpoint_rates(config):
+    ages = (5.8, 4.5, 3.2, 2., .5)
+    data = curved_lightcurve(ages, quadratic=.025)
+    fit = s.joint_trend(s.nightly_bins(data, config, ASOF), config, ASOF)
+    assert fit["trend"] == "rising"
+    assert fit["rate_fit_order"] == 2
+    assert fit["rise_rate"] == pytest.approx(.03 + .025 * (5.8 + .5), abs=1e-9)
+    assert fit["instantaneous_rise_rate"] == pytest.approx(.03 + .05 * .5, abs=1e-9)
+    assert fit["rise_rate_kind"] == "fitted_interval_average"
+    assert fit["trend_chi2"] < 1e-10
+
+
+def test_three_bins_do_not_force_an_exact_quadratic(config):
+    fit = s.joint_trend(s.nightly_bins(curved_lightcurve((5.5, 3., .2)), config, ASOF), config, ASOF)
+    assert fit["rate_fit_order"] == 1
+    details = json.loads(fit["trend_series"])
+    assert details[0]["rate_fit_dof"] == 1
+
+
+def test_different_positive_band_rates_do_not_require_a_shared_shape(config):
+    data = pd.concat([lightcurve("LSST", "g", rate=.04), lightcurve("LSST", "r", rate=.12)])
+    fit = s.joint_trend(s.nightly_bins(data, config, ASOF), config, ASOF)
+    assert fit["trend"] == "rising"
+    rates = {x["band"]: x["rise_rate"] for x in json.loads(fit["trend_series"])}
+    assert rates["g"] == pytest.approx(.04)
+    assert rates["r"] == pytest.approx(.12)
+
+
+def test_fast_rising_band_is_not_hidden_by_a_slower_reported_band(config):
+    targets, _, _, _ = s.demo_data(config, ASOF)
+    target = targets.iloc[:1]
+    key = target.object_key.iloc[0]
+    data = pd.concat([lightcurve("LSST", "g", rate=.04, key=key),
+                      lightcurve("LSST", "r", rate=.5, offset=.2, key=key)])
+    review, top, _, _ = s.evaluate(target, data, config, ASOF)
+    assert not len(top)
+    assert review.rise_rate_max.iloc[0] == pytest.approx(.5)
+    assert "rise faster than configured maximum" in review.reasons.iloc[0]
+
+
+def test_two_recent_bins_are_explicitly_flagged_without_a_quadratic(config):
+    data = lightcurve(ages=(10., 2.7, .2))
+    fit = s.joint_trend(s.nightly_bins(data, config, ASOF), config, ASOF)
+    assert fit["trend"] == "rising"
+    assert fit["rise_rate"] == pytest.approx(.04)
+    assert fit["rate_fit_order"] == 1
+    assert "two_bin_rate_no_residual_check" in fit["fit_flags"]
+    assert np.isnan(fit["trend_chi2"])
+
+
+def test_recent_plateau_is_not_selected_from_an_older_rise(config):
+    data = lightcurve(ages=(12., 10., 8., 5., 3., .2), rate=.1)
+    recent = data.mjd.ge(ASOF - 6)
+    data.loc[recent, "flux_ujy"] = s.ab_to_ujy(19.)
+    data.loc[recent, "fluxerr_ujy"] = s.ab_to_ujy(19.) * .01
+    fit = s.joint_trend(s.nightly_bins(data, config, ASOF), config, ASOF)
+    assert fit["trend"] == "flat"
+
+
+def test_latest_significant_decline_overrides_earlier_brightening(config):
+    data = lightcurve(ages=(5.5, 4., 2., .2), rate=.15)
+    last = data.mjd.idxmax()
+    data.loc[last, "flux_ujy"] = s.ab_to_ujy(19.7)
+    data.loc[last, "fluxerr_ujy"] = s.ab_to_ujy(19.7) * .01
+    fit = s.joint_trend(s.nightly_bins(data, config, ASOF), config, ASOF)
+    assert fit["trend"] == "fading"
+
+
+def test_half_day_bins_keep_different_halves_of_same_utc_day(config):
+    data = lightcurve(ages=(3.1, 2.9))
+    assert len(s.nightly_bins(data, config, ASOF)) == 2
+    config["cuts"]["bin_days"] = 1.
+    assert len(s.nightly_bins(data, config, ASOF)) == 1
+
+
+def test_unfetched_history_is_not_recorded_as_a_measured_colour_failure(config):
+    target = pd.DataFrame([candidate("LSST:unknown", "LSST", 10., "2026unknown")])
+    review, top, _, _ = s.evaluate(target, s.empty_photometry(), config, ASOF)
+    row = review.iloc[0]
+    assert not len(top)
+    assert row.assessment_state == "not_assessed"
+    assert row.trend == "not_assessed"
+    assert row.history_state == "not_processed"
+    assert "blue colour not established" not in row.reasons
+    assert "rise not established" not in row.reasons
+
+
+def test_replay_keeps_identifiers_cutoff_and_source_issues_without_network(config, tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    candidates, photometry, _, _ = s.demo_data(config, ASOF)
+    original_id = "171264332352454737"
+    photometry["origin_object_id"] = original_id
+    candidates.to_csv(source / "candidate_audit.csv", index=False)
+    photometry.to_csv(source / "combined_photometry.csv", index=False)
+    s.atomic_text(source / "original_draft.yaml", yaml.safe_dump({"prototype": {"search_end_mjd_utc": ASOF}}))
+    s.json_file(source / "validation.json", {"metadata": "original_draft.yaml",
+                "source_issues": [{"stage": "original run", "detail": "History cap reached"}]})
+    loaded = s.replay_inputs(source)
+    assert loaded[4] == ASOF
+    assert set(loaded[1].origin_object_id) == {original_id}
+    def blocked(*args, **kwargs):
+        pytest.fail("Offline replay attempted a network call")
+    monkeypatch.setattr(s.requests, "get", blocked)
+    monkeypatch.setattr(s.requests, "post", blocked)
+    result = s.main(["--mode", "replay", "--replay-run", str(source), "--config", str(ROOT / "config.yaml"),
+                     "--output-root", str(tmp_path / "output"), "--cache-dir", str(tmp_path / "cache"), "--publish"])
+    assert result == 2
+    runs = list((tmp_path / "output").iterdir())
+    validation = json.loads((runs[0] / "validation.json").read_text())
+    assert validation["mode"] == "replay"
+    assert not validation["collector_marker_written"]
+    assert validation["source_issues"][0]["detail"] == "History cap reached"
+    assert "trend_series" in validation["paths"]
+
+
+def test_explicit_replay_cutoff_accepts_iso_offsets_and_utc_z():
+    expected = s.utc_cutoff("2026-12-09T13:38:37.497849Z")
+    assert s.utc_cutoff("2026-12-09T13:38:37.497849+00:00") == expected
+    assert s.utc_cutoff("2026-12-09T15:38:37.497849+02:00") == expected
+    assert s.utc_cutoff("2026-12-09T13:38:37.497849") == expected
+
+
 @pytest.mark.parametrize("missing_hour", [False, True])
 def test_tns_lagging_base_is_bridged_by_daily_then_hourly_deltas(config, tmp_path, monkeypatch, missing_hour):
     class FrozenDatetime(datetime):

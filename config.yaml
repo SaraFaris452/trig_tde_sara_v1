@@ -5,7 +5,7 @@ selector:
   owner: Sara Faris
   chpc_username: u6080952
   repo: 'https://github.com/SaraFaris452/trig_tde_sara_v1'
-  tag: 0.1.0
+  tag: 0.2.0
   mode: singular
 discovery:
   lookback_days: 20.0
@@ -47,7 +47,12 @@ cuts:
   trend_sigma: 2.0
   max_rise_rate: 0.4
   max_reduced_chi2: 25.0
-  bin_days: 1.0
+  # Fit-quality warning threshold; no longer a veto on observed brightening.
+  bin_days: 0.5
+  recent_rise_window_days: 6.0
+  min_recent_rise_span_days: 1.0
+  rate_fit_order: 2
+  min_quadratic_bins: 5
   snr_min: 5.0
   quality_min: 0.5
   max_current_mag_age_days: 3.0

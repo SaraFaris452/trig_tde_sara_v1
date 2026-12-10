@@ -39,13 +39,13 @@ from astropy.time import Time
 from astropy.utils import iers
 from dotenv import load_dotenv
 iers.conf.auto_download = False
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 LOG = logging.getLogger("trig_tde_sara")
 ENDPOINTS = {"LSST": "https://api.lasair.lsst.ac.uk/api", "ZTF": "https://lasair-ztf.lsst.ac.uk/api"}
 DEFAULTS = {
     "selector": {"name": "trig_tde_sara", "owner": "Sara Faris", "chpc_username": "u6080952",
                  "repo": "", "tag": VERSION, "mode": "singular"},
-    "discovery": {"lookback_days": 1., "pool_days": 30., "surveys": ["LSST", "ZTF"],
+    "discovery": {"lookback_days": 20., "pool_days": 30., "surveys": ["LSST", "ZTF"],
                   "max_query_rows": 5000, "page_size": 500, "max_history_targets": 60,
                   "tns_mode": "reported", "tns_seeds": True, "max_tns_seeds": 30,
                   "tns_staged_file": None, "crossmatch_radius_arcsec": .7},
@@ -55,7 +55,9 @@ DEFAULTS = {
              "blue_limits": {"g-r": .1, "r-i": .1, "u-g": 0.}, "colour_dt_days": 1.,
              "colour_sigma": 0., "rise_window_days": 14., "min_rise_span_days": 2.,
              "min_rise_bins": 3, "trend_sigma": 2., "max_rise_rate": .4,
-             "max_reduced_chi2": 25., "bin_days": 1., "snr_min": 5., "quality_min": .5,
+             "max_reduced_chi2": 25., "bin_days": .5, "snr_min": 5., "quality_min": .5,
+             "recent_rise_window_days": 6., "min_recent_rise_span_days": 1.,
+             "rate_fit_order": 2, "min_quadratic_bins": 5,
              "max_current_mag_age_days": 3., "dec_min": -90., "dec_max": 90.},
     "ranking": {"top_n": 30, "colour_weight": .5, "rise_weight": .5,
                 "colour_scale_mag": .15, "rise_scale_mag_per_day": .05,
@@ -95,7 +97,7 @@ def read_config(path=None):
         raise ValueError("Only LSST and ZTF are supported discovery brokers")
     integer_options = {"ranking": ["top_n"], "atlas": ["top_n", "max_pending_checks"],
         "discovery": ["max_query_rows", "page_size", "max_history_targets", "max_tns_seeds"],
-        "runtime": ["hourly_budget", "request_budget"], "cuts": ["min_detections", "min_nights", "min_rise_bins"],
+        "runtime": ["hourly_budget", "request_budget"], "cuts": ["min_detections", "min_nights", "min_rise_bins", "min_quadratic_bins"],
         "observing": ["n_exposures"]}
     for section, names in integer_options.items():
         for name in names:
@@ -107,7 +109,8 @@ def read_config(path=None):
             if isinstance(value, (int, float)) and not isinstance(value, bool) and not np.isfinite(value):
                 raise ValueError(section + "." + name + " must be finite")
     positive = {"cuts": ["nuclear_radius_arcsec", "colour_dt_days", "rise_window_days", "min_rise_span_days",
-                        "trend_sigma", "max_reduced_chi2", "bin_days", "snr_min", "max_current_mag_age_days"],
+                        "trend_sigma", "max_reduced_chi2", "bin_days", "snr_min", "max_current_mag_age_days",
+                        "recent_rise_window_days", "min_recent_rise_span_days"],
                 "ranking": ["colour_scale_mag", "rise_scale_mag_per_day"],
                 "discovery": ["lookback_days", "pool_days", "crossmatch_radius_arcsec"],
                 "atlas": ["lookback_days", "refresh_days"], "observing": ["valid_days", "search_radius"],
@@ -117,6 +120,12 @@ def read_config(path=None):
             if config[section][name] <= 0:
                 raise ValueError(section + "." + name + " must be positive")
     c, r = config["cuts"], config["ranking"]
+    if isinstance(c["rate_fit_order"], bool) or c["rate_fit_order"] not in {1, 2}:
+        raise ValueError("rate_fit_order must be 1 or 2")
+    if c["min_quadratic_bins"] < 4:
+        raise ValueError("A quadratic needs at least four bins for a residual check")
+    if not c["min_recent_rise_span_days"] <= c["recent_rise_window_days"] <= c["rise_window_days"]:
+        raise ValueError("Recent-rise span/window must fit inside the history window")
     if c["max_rise_rate"] is not None and c["max_rise_rate"] <= 0:
         raise ValueError("max_rise_rate must be null or positive")
     if not -90 <= c["dec_min"] <= c["dec_max"] <= 90:
@@ -221,12 +230,76 @@ def nightly_bins(data, config, as_of):
     return pd.DataFrame(rows)
 
 
+def temporal_brightness_change(group):
+    """Compare disjoint earlier/later halves in flux, not counts around a median.
+
+    Sigma uses the supplied measurement errors; it is not a TDE probability or a
+    calibrated false-positive probability for intrinsically variable sources.
+    """
+    group = group.sort_values("mjd")
+    half = len(group) // 2
+    parts = []
+    for block in (group.iloc[:half], group.iloc[half:]):
+        weight = 1 / block.fluxerr_ujy.to_numpy() ** 2
+        parts.append((float(np.average(block.flux_ujy, weights=weight)),
+                      float(1 / np.sqrt(weight.sum()))))
+    change = parts[1][0] - parts[0][0]
+    error = float(np.hypot(parts[0][1], parts[1][1]))
+    return {"change_ujy": change, "change_err_ujy": error, "brightening_sigma": change / error}
+
+
+def fit_series_rate(group, cuts):
+    """Independent weighted magnitude fit; rate is its interval-average change.
+
+    A quadratic derivative at the endpoint is reported separately. A two-bin
+    linear rate has propagated measurement uncertainty but no residual test.
+    """
+    group = group.sort_values("mjd")
+    time = group.mjd.to_numpy(float)
+    span = float(time[-1] - time[0])
+    degree = 2 if cuts["rate_fit_order"] == 2 and len(group) >= cuts["min_quadratic_bins"] else 1
+    x = (time - time[-1]) / span
+    design = np.column_stack([x ** k for k in range(degree + 1)])
+    error = group.magerr.to_numpy(float)
+    weighted = design / error[:, None]
+    coef, _, rank, _ = np.linalg.lstsq(weighted, group.mag.to_numpy(float) / error, rcond=None)
+    if rank != degree + 1:
+        raise ValueError("Rate fit is rank deficient")
+    dof = int(len(group) - rank)
+    chi2 = float(np.sum(((group.mag - design @ coef) / error) ** 2))
+    reduced = chi2 / dof if dof else np.nan
+    covariance = np.linalg.inv(weighted.T @ weighted) * (max(1., reduced) if dof else 1.)
+    contrast = (np.array([(-1.) ** k for k in range(degree + 1)]) - design[-1]) / span
+    rate = float(contrast @ coef)
+    rate_err = float(np.sqrt(max(0., contrast @ covariance @ contrast)))
+    derivative = np.zeros(degree + 1)
+    derivative[1] = -1 / span
+    instantaneous = float(derivative @ coef)
+    flags = []
+    if not dof:
+        flags.append("two_bin_rate_no_residual_check")
+    if np.isfinite(reduced) and reduced > cuts["max_reduced_chi2"]:
+        flags.append("poor_rate_fit")
+    if instantaneous <= 0 < rate:
+        flags.append("endpoint_derivative_not_brightening")
+    return {"rate_model": "quadratic" if degree == 2 else "linear", "rate_fit_order": degree,
+            "rate_fit_bins": len(group), "rate_fit_dof": dof, "rate_fit_start_mjd": float(time[0]),
+            "rate_fit_end_mjd": float(time[-1]), "rate_fit_span_days": span,
+            "rise_rate": rate, "rise_rate_err": rate_err,
+            "instantaneous_rise_rate": instantaneous,
+            "instantaneous_rise_rate_err": float(np.sqrt(max(0., derivative @ covariance @ derivative))),
+            "fit_reduced_chi2": reduced, "fit_flags": flags}
+
+
 def joint_trend(bins, config, as_of):
-    """One slope, independent survey/filter/reference intercepts; no gap-only rise."""
+    """Observed recent brightening per series, independently of polynomial quality."""
     c = config["cuts"]
     missing = dict(trend="insufficient", rise_rate=np.nan, rise_rate_err=np.nan,
                    rise_sigma=np.nan, rise_span_days=0., rise_bins=0, trend_chi2=np.nan,
-                   n_fit_series=0, rising_series=0, fading_series=0)
+                   n_fit_series=0, rising_series=0, fading_series=0, rise_rate_max=np.nan,
+                   rise_rate_series="", rise_rate_kind="fitted_interval_average",
+                   instantaneous_rise_rate=np.nan, rate_model="", rate_fit_order=0,
+                   brightening_sigma=np.nan, fit_flags="", trend_series="[]")
     if bins.empty:
         return missing
     d = bins[(bins.snr >= c["snr_min"]) & np.isfinite(bins.magerr) & bins.magerr.gt(0)].copy()
@@ -235,46 +308,57 @@ def joint_trend(bins, config, as_of):
     latest = bins.sort_values("mjd").groupby("fit_series").tail(1)
     active = latest.loc[latest.snr.ge(c["snr_min"]) & latest.mjd.ge(as_of - c["max_current_mag_age_days"]), "fit_series"]
     d = d[d.fit_series.isin(active)]
-    supported = [g for _, g in d.groupby("fit_series") if len(g) >= 2 and g.mjd.max() > g.mjd.min()]
-    if not supported:
-        return missing
-    d = pd.concat(supported)
-    spans = [float(g.mjd.max() - g.mjd.min()) for g in supported]
-    n, nseries, span = len(d), len(supported), max(spans)
-    info = {**missing, "rise_bins": n, "n_fit_series": nseries, "rise_span_days": span}
-    if n < c["min_rise_bins"] or span < c["min_rise_span_days"] or n - nseries - 1 < 1:
-        return info
-    numerator, denominator, pieces = 0., 0., []
-    signs = []
-    for g in supported:
-        t, m, e = g.mjd.to_numpy(), g.mag.to_numpy(), g.magerr.to_numpy()
-        w = 1 / e ** 2
-        dt, dm = t - np.average(t, weights=w), m - np.average(m, weights=w)
-        den = float(np.sum(w * dt ** 2))
-        numerator += float(np.sum(w * dt * dm))
-        denominator += den
-        pieces.append((dt, dm, w))
-        if len(g) >= c["min_rise_bins"] and t.max() - t.min() >= c["min_rise_span_days"]:
-            slope = float(np.sum(w * dt * dm) / den)
-            chi = float(np.sum(w * (dm - slope * dt) ** 2) / max(1, len(g) - 2))
-            err = np.sqrt(max(1., chi) / den)
-            signs.append(-slope / err)
-    if denominator <= 0:
-        return info
-    slope = numerator / denominator
-    chi2 = sum(float(np.sum(w * (dm - slope * dt) ** 2)) for dt, dm, w in pieces) / (n - nseries - 1)
-    err = float(np.sqrt(max(1., chi2) / denominator))
-    sigma = -slope / err
-    nrise = sum(s > c["trend_sigma"] for s in signs)
-    nfade = sum(s < -c["trend_sigma"] for s in signs)
-    state = "rising" if sigma > c["trend_sigma"] else "fading" if sigma < -c["trend_sigma"] else "flat"
-    if (nrise and nfade) or (state == "rising" and nfade) or (state == "fading" and nrise):
-        state = "conflicting"
-    if chi2 > c["max_reduced_chi2"]:
-        state = "variable"
-    return {**info, "trend": state, "rise_rate": -float(slope), "rise_rate_err": err,
-            "rise_sigma": float(sigma), "trend_chi2": float(chi2),
-            "rising_series": nrise, "fading_series": nfade}
+    details = []
+    for series, g in d.groupby("fit_series", sort=True):
+        g = g.sort_values("mjd")
+        span = float(g.mjd.max() - g.mjd.min())
+        entry = {"fit_series": str(series), "survey": str(g.survey.iloc[0]), "band": str(g.band.iloc[0]),
+                 "history_bins": len(g), "history_span_days": span, "trend": "insufficient"}
+        recent = g[g.mjd.ge(as_of - c["recent_rise_window_days"])]
+        entry["recent_bins"] = len(recent)
+        if len(g) < c["min_rise_bins"] or span < c["min_rise_span_days"]:
+            details.append(entry)
+            continue
+        if len(recent) < 2 or recent.mjd.max() - recent.mjd.min() < c["min_recent_rise_span_days"]:
+            entry["trend"] = "insufficient_recent"
+            details.append(entry)
+            continue
+        entry.update(temporal_brightness_change(recent))
+        pair = recent.iloc[-2:]
+        pair_sigma = float((pair.flux_ujy.iloc[-1] - pair.flux_ujy.iloc[0]) /
+                           np.hypot(pair.fluxerr_ujy.iloc[0], pair.fluxerr_ujy.iloc[-1]))
+        entry["latest_pair_sigma"] = pair_sigma
+        signal = entry["brightening_sigma"]
+        entry["trend"] = "rising" if signal > c["trend_sigma"] else "fading" if signal < -c["trend_sigma"] else "flat"
+        # A large earlier rise must not erase a significant latest decline.
+        if pair_sigma < -c["trend_sigma"]:
+            entry["trend"] = "fading"
+        entry.update(fit_series_rate(recent, c))
+        if abs(pair_sigma) <= c["trend_sigma"]:
+            entry["fit_flags"].append("latest_pair_change_not_significant")
+        details.append(entry)
+    rising = [e for e in details if e["trend"] == "rising"]
+    fading = [e for e in details if e["trend"] == "fading"]
+    fitted = [e for e in details if "rise_rate" in e]
+    state = "conflicting" if rising and fading else "rising" if rising else "fading" if fading else "flat" if fitted else "insufficient"
+    # Report one well-supported series explicitly, rather than averaging
+    # physically different passband slopes. All per-series rates remain saved.
+    choices = rising or fading or fitted
+    chosen = sorted(choices, key=lambda e: (-e["rate_fit_bins"], -e["rate_fit_span_days"],
+                                          e["rise_rate_err"], e["fit_series"]))[0] if choices else None
+    result = {**missing, "trend": state, "rise_bins": sum(e["history_bins"] for e in details),
+              "rise_span_days": max((e["history_span_days"] for e in details), default=0.),
+              "n_fit_series": len(fitted), "rising_series": len(rising), "fading_series": len(fading)}
+    if chosen:
+        result.update({k: chosen[k] for k in ("rise_rate", "rise_rate_err", "instantaneous_rise_rate", "rate_model", "rate_fit_order")})
+        result.update(trend_chi2=chosen["fit_reduced_chi2"], rise_rate_series=chosen["fit_series"],
+                      brightening_sigma=chosen["brightening_sigma"],
+                      rise_sigma=chosen["rise_rate"] / chosen["rise_rate_err"] if chosen["rise_rate_err"] > 0 else np.nan,
+                      rise_rate_max=max(e["rise_rate"] for e in (rising or choices)),
+                      fit_flags="; ".join(sorted({flag for e in choices for flag in e["fit_flags"]})))
+    serializable = [{k: (None if isinstance(v, float) and not np.isfinite(v) else v) for k, v in e.items()} for e in details]
+    result["trend_series"] = json.dumps(serializable, sort_keys=True, allow_nan=False)
+    return result
 
 
 def measure_colours(bins, config, as_of):
@@ -437,11 +521,15 @@ def add_context(candidates, config, root):
     return d
 
 
-def evaluate(candidates, photometry, config, as_of):
+def evaluate(candidates, photometry, config, as_of, history_status=None):
     """Derive all features after the accepted survey histories have been merged."""
     bins = nightly_bins(photometry, config, as_of)
     c, r = config["cuts"], config["ranking"]
     rows, colour_rows = [], []
+    histories = {}
+    if history_status is not None and len(history_status):
+        histories = {str(key): set(group.status.astype(str)) for key, group in history_status.groupby("object_key")}
+    available = set(photometry.object_key.astype(str)) if len(photometry) else set()
     for target in candidates.to_dict("records"):
         key = target["object_key"]
         local = bins[bins.object_key.eq(key)] if len(bins) else bins
@@ -450,31 +538,48 @@ def evaluate(candidates, photometry, config, as_of):
         for col in colours:
             colour_rows.append({"object_key": key, **col})
         reasons = context_reasons(target, config)
+        statuses = histories.get(str(key), set())
+        history_state = ("partial_history" if key in available and "failed" in statuses else
+                         "history_available" if key in available else
+                         "history_failed" if statuses == {"failed"} else
+                         "history_empty" if statuses else "not_processed")
+        unassessed = history_state in {"not_processed", "history_failed", "history_empty"}
+        if unassessed:
+            trend["trend"] = "not_assessed"
+            reasons.append("not assessed: " + history_state)
         positive = local[local.snr.ge(c["snr_min"])] if len(local) else local
         latest = positive.sort_values(["mjd", "survey", "band"], kind="stable").iloc[-1] if len(positive) else None
         # A newer non-detection must not be replaced by a stale detection in its series.
         visits = local.sort_values("mjd").groupby("fit_series").tail(1) if len(local) else local
         current = visits[visits.snr.ge(c["snr_min"]) & visits.mjd.ge(as_of - c["max_current_mag_age_days"])] if len(visits) else visits
-        if current.empty:
+        if current.empty and not unassessed:
             reasons.append("no recent valid detection")
-        else:
+        elif not current.empty:
             latest = current.sort_values(["mjd", "survey", "band"], kind="stable").iloc[-1]
             if not (current.mag < c["mag_limit"]).any():
                 reasons.append("magnitude limit")
         nights = int(np.floor(positive.mjd).nunique()) if len(positive) else 0
         detections = int(positive.n_raw.sum()) if len(positive) else 0
-        if detections < c["min_detections"] or nights < c["min_nights"]:
+        if not unassessed and (detections < c["min_detections"] or nights < c["min_nights"]):
             reasons.append("insufficient detections or nights")
-        if trend["trend"] != "rising":
+        if not unassessed and trend["trend"] != "rising":
             reasons.append("rise not established: " + trend["trend"])
-        if c["max_rise_rate"] is not None and trend["rise_rate"] > c["max_rise_rate"]:
+        if c["max_rise_rate"] is not None and trend["rise_rate_max"] > c["max_rise_rate"]:
             reasons.append("rise faster than configured maximum")
         blue = any(x["colour"] + c["colour_sigma"] * x["error"] <= x["limit"] for x in colours)
         red = any(x["colour"] + c["colour_sigma"] * x["error"] > x["limit"] for x in colours)
-        if not blue:
+        if not blue and not unassessed:
             reasons.append("blue colour not established")
         if red:
             reasons.append("measured colour exceeds configured cut")
+        colour_age = as_of - max((x["mjd"] for x in colours), default=np.nan)
+        review_flags = [x for x in trend["fit_flags"].split("; ") if x]
+        if colours and colour_age > c["max_current_mag_age_days"]:
+            review_flags.append("colour_measurements_not_current")
+        if history_state == "partial_history":
+            review_flags.append("partial_history")
+        if str(target.get("tns_lookup_status", "")) == "not_checked":
+            review_flags.append("tns_classification_not_rechecked")
         if not c["dec_min"] <= number(target.get("dec")) <= c["dec_max"]:
             reasons.append("declination outside configured programme")
         colour_score = float(np.mean([1 / (1 + np.exp(np.clip((x["colour"] - x["limit"]) /
@@ -484,6 +589,9 @@ def evaluate(candidates, photometry, config, as_of):
             + r["ea_bonus"] * bool(target.get("ea_match", False))
             + r["ep_bonus"] * bool(target.get("ep_match", False)), 0, 1))
         rows.append({**target, **trend, "selected": not reasons, "reasons": "; ".join(reasons),
+            "history_state": history_state,
+            "colour_age_days": colour_age, "review_flags": "; ".join(review_flags),
+            "assessment_state": "context_rejected" if context_reasons(target, config) else "not_assessed" if unassessed else "insufficient_data" if trend["trend"] == "insufficient" else "evaluated",
             "merit": merit, "colour_score": colour_score, "rise_score": float(rise_score),
             "latest_mag": float(latest.mag) if latest is not None else np.nan,
             "latest_mjd": float(latest.mjd) if latest is not None else np.nan,
@@ -1760,7 +1868,7 @@ def target_table(top, bins, config, observing_mjd):
                 targets[prefix + slug] = top.object_key.map(latest[name])
             bandpasses[slug] = {"system": "AB", "mag_type": "psf_difference_or_host_subtracted",
                 "err_metric": "1sigma", "survey": str(survey), "band": str(band),
-                "measurement": "inverse-variance daily flux bin"}
+                "measurement": "inverse-variance transient-flux time bin", "bin_days": config["cuts"]["bin_days"]}
     return targets.reindex(columns=REQUIRED_TARGET_COLUMNS + [x for x in targets if x not in REQUIRED_TARGET_COLUMNS]), bandpasses
 
 
@@ -1771,7 +1879,7 @@ def export_run(folder, review, top, bins, photometry, colours, reports, history_
     stamp = folder.name
     stem = name + "_" + stamp
     observed = float(Time(datetime.now(timezone.utc)).mjd)
-    targets, bandpasses = target_table(top, bins, config, observed)
+    targets, bandpasses = target_table(top, bins, config, as_of if mode == "replay" else observed)
     paths = {}
     empty_columns = {
         "tns_reports": ["object_key", "survey", "instrument", "band", "unit", "mjd", "flux", "fluxerr", "photometry_kind", "used_for_features", "exclusion_reason"],
@@ -1779,9 +1887,15 @@ def export_run(folder, review, top, bins, photometry, colours, reports, history_
         "colour_measurements": ["object_key", "survey", "pair", "colour", "error", "mjd", "dt", "limit"],
         "nightly_bins": PHOT_COLUMNS + ["fit_series", "night", "n_raw", "snr"],
     }
+    series_rows = []
+    for row in review.to_dict("records"):
+        for series in json.loads(row.get("trend_series", "[]")):
+            series_rows.append({"object_key": row["object_key"], **series})
+    series_table = pd.DataFrame(series_rows) if series_rows else pd.DataFrame(columns=["object_key", "fit_series", "trend"])
     for label, table in (("ranked_candidates", top), ("candidate_audit", review), ("combined_photometry", photometry),
                          ("nightly_bins", bins), ("colour_measurements", colours), ("tns_reports", reports),
-                         ("history_status", history_status), ("atlas_status", atlas_status), (stem + "_targets", targets)):
+                         ("history_status", history_status), ("atlas_status", atlas_status),
+                         ("trend_series", series_table), (stem + "_targets", targets)):
         path = folder / (label + ".csv")
         if table.empty and not len(table.columns):
             table = pd.DataFrame(columns=empty_columns.get(label, []))
@@ -1791,7 +1905,7 @@ def export_run(folder, review, top, bins, photometry, colours, reports, history_
     publication_issues = []
     selector = config["selector"]
     if mode != "live":
-        publication_issues.append("Synthetic demo run")
+        publication_issues.append("Offline replay of saved observations; not a current live run" if mode == "replay" else "Synthetic demo run")
     if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", selector["repo"]):
         publication_issues.append("Real GitHub repository URL has not been configured")
     if not config["observing"]["ir_policy_confirmed"]:
@@ -1822,7 +1936,10 @@ def export_run(folder, review, top, bins, photometry, colours, reports, history_
     meta_path = folder / (stem + suffix)
     # Publish marker is written last, after the complete CSV and diagnostics.
     atomic_text(meta_path, yaml.safe_dump(meta, sort_keys=False, allow_unicode=True))
-    validation = {"mode": mode, "targets": len(top), "target_schema_issues": schema_issues,
+    summary = {"candidate_records": len(review), "selected": int(review.selected.sum()) if len(review) else 0,
+               "trend_counts": {str(k): int(v) for k, v in review.trend.value_counts().items()} if "trend" in review else {},
+               "assessment_counts": {str(k): int(v) for k, v in review.assessment_state.value_counts().items()} if "assessment_state" in review else {}}
+    validation = {"mode": mode, "targets": len(top), "selection_summary": summary, "target_schema_issues": schema_issues,
                   "source_issues": runtime.issues, "publication_issues": publication_issues,
                   "collector_marker_written": suffix == "_meta.yaml", "metadata": meta_path.name,
                   "paths": paths, "events": runtime.events}
@@ -1876,9 +1993,51 @@ def run_lock(cache):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def replay_inputs(folder, cutoff=None):
+    """Read saved real observations without brokers, credentials or ATLAS jobs."""
+    folder = Path(folder).expanduser().resolve()
+    validation = {}
+    if (folder / "validation.json").exists():
+        validation = json.loads((folder / "validation.json").read_text())
+    else:
+        validation["source_issues"] = [{"stage": "replay input coverage", "detail": "Original validation.json was not supplied; original source coverage is unverified"}]
+    if cutoff is None:
+        metadata_name = validation.get("metadata", "")
+        if not metadata_name or Path(metadata_name).name != metadata_name:
+            raise ValueError("Replay needs the original validation/metadata files or an explicit --as-of UTC cutoff")
+        metadata = yaml.safe_load((folder / metadata_name).read_text())
+        cutoff = number(metadata.get("prototype", {}).get("search_end_mjd_utc"))
+    if not np.isfinite(cutoff):
+        raise ValueError("Replay cutoff is missing or invalid; supply --as-of")
+    candidates = pd.read_csv(folder / "candidate_audit.csv", dtype=str, keep_default_na=False)
+    photometry = pd.read_csv(folder / "combined_photometry.csv", dtype=str, keep_default_na=False)
+    if "object_key" not in candidates or not set(PHOT_COLUMNS).issubset(photometry):
+        raise ValueError("Replay needs the original candidate_audit.csv and combined_photometry.csv")
+    for name in ("ea_match", "ep_match", "agn_match", "identity_ambiguous"):
+        if name in candidates:
+            candidates[name] = candidates[name].map(truth)
+    for name in ("ra", "dec", "sep_arcsec", "last_mjd", "first_mjd", "summary_mag"):
+        if name in candidates:
+            candidates[name] = pd.to_numeric(candidates[name], errors="coerce")
+    for name in ("mjd", "mjd_native", "flux_ujy", "fluxerr_ujy", "mag", "magerr", "limmag", "quality"):
+        photometry[name] = pd.to_numeric(photometry[name], errors="coerce")
+    def optional_csv(name):
+        path = folder / name
+        return pd.read_csv(path, dtype=str, keep_default_na=False) if path.exists() and path.stat().st_size else pd.DataFrame()
+    return candidates, clean_photometry(photometry), optional_csv("history_status.csv"), optional_csv("tns_reports.csv"), float(cutoff), validation
+
+
+def utc_cutoff(value):
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return float(Time(parsed.astimezone(timezone.utc)).mjd)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["demo", "live"], default="demo")
+    parser.add_argument("--mode", choices=["demo", "live", "replay"], default="demo")
+    parser.add_argument("--replay-run", help="Saved run directory for --mode replay; original UTC cutoff is reused")
     parser.add_argument("--config", default=str(Path(__file__).with_name("config.yaml")))
     parser.add_argument("--env-file", default=os.getenv("TDE_ENV_FILE", "~/TDE_private/credentials.env"))
     parser.add_argument("--output-root")
@@ -1892,6 +2051,12 @@ def main(argv=None):
     folder = None
     try:
         config = read_config(args.config)
+        replay = None
+        explicit_cutoff = utc_cutoff(args.as_of) if args.as_of else None
+        if args.mode == "replay":
+            if not args.replay_run:
+                raise ValueError("--mode replay requires --replay-run")
+            replay = replay_inputs(args.replay_run, explicit_cutoff)
         if args.mode == "live":
             env_path = Path(args.env_file).expanduser()
             if env_path.exists():
@@ -1905,25 +2070,33 @@ def main(argv=None):
         folder.mkdir(parents=True, exist_ok=False)
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
             handlers=[logging.StreamHandler(), logging.FileHandler(folder / "run.log")], force=True)
-        as_of = float(Time(args.as_of, scale="utc").mjd) if args.as_of else float(Time(started).mjd)
+        as_of = replay[4] if replay else explicit_cutoff if explicit_cutoff is not None else float(Time(started).mjd)
         runtime = Runtime(config, cache)
         with run_lock(cache):
-            if args.mode == "demo":
+            if replay:
+                candidates, photometry, histories, reports, _, previous = replay
+                runtime.issues.extend(previous.get("source_issues", []))
+                runtime.events.append({"stage": "offline_replay", "source_run": str(Path(args.replay_run).resolve()),
+                                       "as_of_mjd_utc": as_of, "new_http_calls": 0})
+            elif args.mode == "demo":
                 candidates, photometry, histories, reports = demo_data(config, as_of)
             else:
                 candidates, photometry, histories, reports = live_data(config, root, runtime, as_of)
-            review, top, bins, colours = evaluate(candidates, photometry, config, as_of)
+            review, top, bins, colours = evaluate(candidates, photometry, config, as_of, histories)
             atlas = pd.DataFrame(columns=["object_key", "state", "detail"])
             if args.mode == "live" and config["atlas"]["enabled"]:
                 extra, atlas = atlas_histories(candidates, top, runtime, as_of, submit=True)
                 if len(extra):
                     photometry = clean_photometry(pd.concat([photometry, extra], ignore_index=True))
-                    review, top, bins, colours = evaluate(candidates, photometry, config, as_of)
+                    review, top, bins, colours = evaluate(candidates, photometry, config, as_of, histories)
             result = export_run(folder, review, top, bins, photometry, colours, reports, histories,
                                 atlas, config, runtime, started, args.mode, as_of, publish=args.publish)
-        LOG.info("%s run: selected %s of %s reviewed candidates; outputs: %s", args.mode, len(top), len(review), folder)
+        LOG.info("%s run: selected %s; assessment counts %s; outputs: %s", args.mode, len(top),
+                 result["selection_summary"]["assessment_counts"], folder)
         if args.mode == "demo":
             LOG.info("All demo targets are synthetic. No network requests or ATLAS jobs were made.")
+        elif args.mode == "replay":
+            LOG.info("Replayed saved observations at the original cutoff. No network requests or ATLAS jobs were made.")
         if runtime.issues:
             LOG.warning("Input coverage incomplete: %s issues; see validation.json", len(runtime.issues))
         if args.publish and not result["collector_marker_written"]:

@@ -1,9 +1,12 @@
 # GitHub and Utah setup
 
-This guide prepares a reviewable prototype. No GitHub repository has been
-published and no Utah scheduler or Collector registration has been changed.
-The proposed unique selector name is `trig_tde_sara`; check that it is available
-when the team registers it.
+Sara's existing repository is https://github.com/SaraFaris452/trig_tde_sara_v1
+and its Utah checkout is `selectors/u6080952/trig_tde_sara` below `DUE_ROOT`.
+For the v0.2.0 update, follow [UPDATE_v0.2.0.md](UPDATE_v0.2.0.md): replace the
+existing files, pull the update, replay the saved real observations, then review
+another one-off live run. Daily scheduling and Collector registration remain
+the next deployment steps. The bootstrap instructions below are reference for
+a fresh checkout. Check name availability when registering `trig_tde_sara`.
 
 ## 1. Check the project on your Mac
 
@@ -14,7 +17,7 @@ TNS membership, sky range and provisional observing values.
 The default searches the full sky as in the manual notebook. To restore the
 automated configuration's northern restriction, set `cuts.dec_min: 0.0`.
 
-## 2. Create the GitHub repository
+## 2. Initial repository creation (reference)
 
 Create an **empty** repository in your own GitHub account. Replace the example
 address below with its real URL. From the extracted project folder on your Mac:
@@ -34,7 +37,7 @@ open-source release if desired.
 
 After creating the repository, put its real URL into `selector.repo` in
 `config.yaml`, commit the edit and push it. Tag a reviewed release and set
-`selector.tag` to that version. Until then, `0.1.0` labels this prototype and the
+`selector.tag` to that version. Until then, `0.2.0` labels this prototype and the
 run metadata also contains the source SHA-256.
 
 ## 3. Make a private credentials directory on Utah

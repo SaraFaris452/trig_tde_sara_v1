@@ -1,6 +1,6 @@
 # Basic TRIGGER TDE selector
 
-Prototype prepared for Sara Faris (`u6080952`), 9 December 2026. This is a small
+Prototype v0.2.0 prepared for Sara Faris (`u6080952`), 9 December 2026. This is a small
 GitHub-ready replacement for the discovery/automatic-selection workflow, with
 **one runtime Python file**, one editable configuration, and no notebooks,
 browser previews, plots, ML jobs, or emails. It runs once and exits.
@@ -42,16 +42,17 @@ request. A missed measurement is never interpreted as evidence for a blue rise.
 | Blue evidence | At least one measured configured colour; all available configured colours must pass |
 | Colour limits | `g-r <= 0.1`, `r-i <= 0.1`, `u-g <= 0.0` |
 | Colour pairing | Same survey/instrument family, within 1 day; use latest supported pair |
-| Rise window | Last 14 days; daily inverse-variance bins of signed transient flux |
-| Rise evidence | At least 3 usable bins, at least 2 days within a series, positive brightening above 2 sigma |
+| History / bins | Last 14 days; inverse-variance **0.5-day** bins of signed transient flux |
+| Rise evidence | Per series: at least 3 history bins spanning 2 days; compare time-ordered flux means within the last 6 days, with at least 2 recent bins spanning 1 day and positive change above 2 measurement-error sigma |
+| Rate fit | Each series separately; quadratic with at least 5 recent bins, otherwise linear. Report interval-average and endpoint rates separately |
 | Maximum rise rate | **0.4 mag/day**; positive means brightening |
 | Current magnitude | A valid detection within the last 3 days |
 | Declination | Configurable; check the final `dec_min` / `dec_max` in `config.yaml` |
 | Ranked output | Up to 30 passing objects, highest merit first |
 | ATLAS | Request only the pre-ATLAS top 3; reuse a request for 7 days |
 
-The discovery lookback is the last day of **activity**, not a requirement that an
-object first appeared that day. A persistent 30-day candidate pool allows old,
+The configured discovery lookback is the last **20 days of activity**, not a requirement that an
+object first appeared in that interval. A persistent 30-day candidate pool allows old,
 still-interesting objects to be reconsidered between new alerts. Changing this
 pool retention does not impose a first-detection age cut on newly discovered seeds.
 
@@ -85,22 +86,72 @@ zero; enabling a bonus is an explicit configuration change. Merit stays in [0,1]
    Convert LSST nJy to microJy and TAI epochs to UTC. Retain negative subtraction
    fluxes and upper limits without treating them as positive detections. Prefer
    native measurements to copied TNS reports of the same exposure.
-4. Compute nightly bins, colours and the recent rise **after** this merge. The
-   joint weighted magnitude fit has a common local slope and a separate intercept
-   for each survey/filter/reference/native series. Disjoint one-point series
-   cannot establish a rise. Significant opposite within-series trends are held.
+4. Compute time bins, colours and the recent rise **after** this merge. Within
+   each survey/filter/reference/native series, split recent bins chronologically
+   into disjoint earlier/later halves and compare inverse-variance flux means.
+   Their difference must exceed twice its propagated measurement uncertainty.
+   A significant decline between the latest two bins overrides an older rise.
+   Conflicting independently supported band trends are held. One-point series
+   cannot establish a rise, and old rises cannot substitute for recent evidence.
 5. Apply the cuts and rank. If earlier ATLAS results are ready, merge them and
    recompute the same features. Newly queued jobs are checked once, without a
    polling loop. The requested top 3 are defined before new ATLAS results arrive.
 
-The common local slope is an exploratory approximation, not a physical TDE model.
-Each contributing series must have a usable current visit; a past rise followed
-by a gap or a non-detection cannot establish a current rise in another band.
-Different band evolution can give a poor fit; fits with reduced chi-square above
-25 are held. The error includes the independent intercepts and is enlarged when
-the fit scatters more than expected. Separate passband intercepts do not provide
-an absolute cross-survey colour calibration. Only same-survey near-time pairs
-are used for colours, with no conversion of Rubin filters into ZTF filters.
+These are provisional screening rules, not SDSS requirements or a calibrated
+TDE probability. A time-ordered comparison can include a plateau or noisy last
+pair; `latest_pair_change_not_significant` flags that ambiguity for review. A
+two-bin recent comparison is vulnerable to an outlier and needs image/LC review.
+
+The brightening decision is independent of rate-fit quality. The magnitude fit
+uses each band's own slope/curvature; no common colour evolution is assumed.
+`rate_fit_order: 2` permits a quadratic only with at least `min_quadratic_bins: 5`
+recent bins. Sparse series use a line. Two-bin rates propagate the photometric
+errors but have no residual degrees of freedom and are explicitly flagged.
+`max_reduced_chi2: 25` is now a **warning threshold**, not a selection veto.
+Fit errors are enlarged by sqrt(max(1, reduced chi-square)) when available.
+
+`rise_rate` is the fitted **interval-average** brightening in mag/day, from the
+best-supported rising series (most bins, then longest span, then smallest error).
+`instantaneous_rise_rate` is its endpoint derivative and can differ substantially
+for a quadratic. `rise_rate_series` identifies the reported band. All band rates
+and fit windows are saved in `trend_series.csv`; any supported rising-band
+interval-average rate above **0.4 mag/day** fails the ceiling. A good rise test
+does not make a poor polynomial rate precise: inspect `fit_flags`, `review_flags`
+and the photometry before treating it as a reliable rate or classification.
+
+Only same-survey near-time pairs are used for colours, with no conversion of
+Rubin filters into ZTF filters. Colours still use the available 14-day history;
+`colour_measurements_not_current` flags colours older than the 3-day current-
+detection threshold. This is a review flag rather than a new colour-age cut.
+
+Unfetched or failed histories are labelled **not assessed**, rather than
+being recorded as measured failures of the colour/rise cuts. They remain in
+`candidate_audit.csv`. `validation.json` contains separate assessment counts.
+
+## Reprocess your saved real observations first
+
+This is an offline **replay of real data**, not synthetic demo mode. It reuses
+the original UTC cutoff, inherited source issues, and saved classification
+information; it does not refresh TNS classifications, make API requests, or
+submit ATLAS jobs. Replay output is always draft-only and cannot be published.
+
+From your existing Utah repository:
+
+```bash
+source .venv/bin/activate
+python selector.py --mode replay \
+  --replay-run 20261209T063837_497849-0700 \
+  --output-root replay_tests --cache-dir replay_cache
+```
+
+The original run directory must contain `candidate_audit.csv`,
+`combined_photometry.csv`, `validation.json`, and its metadata YAML. If the
+metadata is unavailable, pass the original UTC `--as-of` explicitly. A missing
+original validation file is recorded as unverified source coverage. Inspect
+`ranked_candidates.csv`, `trend_series.csv` and the target CSV in the new run.
+Exit code 3 means saved outputs have incomplete/unverified input coverage.
+It does not mean the export failed. Daily automation comes after reviewing
+the replay and another one-off live run.
 
 TNS is a reporting service, not a uniform survey. All returned reports are saved.
 An AB magnitude or physical flux is eligible for the transient fits only when its

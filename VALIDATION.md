@@ -1,4 +1,45 @@
-# Validation of this prototype
+# Validation of prototype v0.2.0
+
+## Current update: 9 December 2026
+
+Tested locally with Python 3.12.16, NumPy 2.5.5, pandas 2.3.3, Astropy 7.2.4
+and pytest 9.2.0. **40 tests passed**. This version has not yet been executed
+on Utah or uploaded to Sara's GitHub repository by this assistant.
+
+The regression suite covers curved and linear rises, recent plateaus, latest
+declines, different positive rates by filter, conflicting band trends, sparse
+two-bin rate warnings, the 0.4 mag/day limit including a fast secondary band,
+half-day bins, unfetched histories, UTC offsets, and replay without network
+requests or Collector publication. Existing parsing, crossmatching, calibration,
+format, demo, API-limit reporting and mocked ATLAS tests still pass.
+
+### Replay of Sara's saved real run
+
+- Input: uploaded `candidate_audit.csv`, `combined_photometry.csv`, and
+  `history_status.csv` from Utah run `20261209T063837_497849-0700`.
+- Reused UTC cutoff: **2026-12-09 13:38:37.497849 UTC**.
+- Candidate records: **1,913**. Selected with the revised cuts: **1**, AT2026akxw.
+- Recent rise: **0.071046464 ± 0.003001849 mag/day**, fitted interval-average
+  in LSST z over **1.968705928 days**. Positive means brightening.
+- Only two recent z bins contribute to this rate: a line is used and the
+  lack of residual degrees of freedom is explicitly flagged. A quadratic is
+  not forced through three points.
+- Its available colour measurements are about **nine days old**; its cached
+  TNS classification was not rechecked. Both are review flags. Selection is
+  not confirmation of a TDE or a recommendation to observe it now.
+- A populated target CSV passed `validate_targets`: **no schema issues**.
+- New API requests: **0**. ATLAS submissions: **0**. Collector marker: **false**.
+- The uploaded subset did not contain the original `validation.json`, so the
+  replay marks original source coverage as unverified. Replaying the full
+  original Utah directory preserves its original 18 source warnings instead.
+
+This confirms the revised selection/export path on saved real data, with the
+stated review flags. It does not establish survey completeness, TDE purity or
+current classification status. The science thresholds remain provisional. The
+next validation is an independent one-off live run on Utah and inspection of
+its actual candidates and light curves before daily scheduling/registration.
+
+## Historical v0.1.0 checks
 
 Performed 9 December 2026 in the available Linux environment, using Python 3.12.16,
 NumPy 2.3.5, pandas 2.2.3 and Astropy 7.2.4. The code was not executed on Utah.
