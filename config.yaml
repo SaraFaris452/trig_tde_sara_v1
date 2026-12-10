@@ -1,10 +1,10 @@
-# TNS only; initial m<=23, final m<=21. Blue/rising priority; flat/mild-red kept; ATLAS top 10.
+# ML AGN/SN/NT/missing retained; reject specified non-AGN contaminants >0.5; no E+A/EP ranking.
 selector:
   name: trig_tde_sara
   owner: Sara Faris
   chpc_username: u6080952
   repo: https://github.com/SaraFaris452/trig_tde_sara_v1
-  tag: 0.4.0
+  tag: 0.4.1
   mode: singular
 discovery:
   lookback_days: 30.0
@@ -73,19 +73,19 @@ ranking:
   rise_weight: 0.5
   colour_scale_mag: 0.15
   rise_scale_mag_per_day: 0.05
-  ea_bonus: 0.03
+  ea_bonus: 0.0
   ep_bonus: 0.0
-  tde_bonus: 0.05
+  tde_bonus: 0.01
   order: blue_rising_first
   long_rise_bonus: 0.03
   long_rise_min_days: 15.0
 context:
-  ea_file: data/ea_spectroscopic.csv
+  ea_file: null
   ea_radius_arcsec: 2.0
   agn_file: null
-  ep_file: data/ep_notices.jsonl
+  ep_file: null
   ep_max_dt_days: 30.0
-  known_tde_file: data/known_tdes.csv
+  known_tde_file: null
   known_tde_radius_arcsec: 1.0
 tns:
   photometry: true
@@ -94,6 +94,7 @@ tns:
   cache_hours: 24.0
   min_request_interval_seconds: 3.0
   max_new_objects: 30
+  max_seconds: 90.0
 atlas:
   enabled: true
   top_n: 10
@@ -117,13 +118,13 @@ runtime:
   timeout_seconds: 30
   max_runtime_seconds: 1050.0
   history_cache_hours: 168.0
+  reserve_output_seconds: 120.0
 ml:
   enabled: true
   max_targets: 240
   cache_hours: 24.0
   contaminant_probability: 0.5
   contaminant_classes:
-  - AGN
   - QSO
   - Quasar
   - Blazar
@@ -150,7 +151,9 @@ ml:
   - ECL
   - EB
   - EW
-  max_seconds: 180.0
+  - RRLab
+  - RRLc
+  max_seconds: 90.0
 alerce:
   enabled: true
   lookback_days: 120.0

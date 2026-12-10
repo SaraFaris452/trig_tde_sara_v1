@@ -590,7 +590,7 @@ def test_broker_summary_without_a_calibrated_epoch_is_provisional_only(config):
     assert not review.observing_eligible.iloc[0]
 
 
-@pytest.mark.parametrize("label", ["AGN", "QSO", "Blazar", "CV/Nova", "Nova", "YSO", "LPV", "RR Lyrae", "EB/EW"])
+@pytest.mark.parametrize("label", ["QSO", "Blazar", "CV/Nova", "Nova", "YSO", "VS", "CV", "LPV", "RR Lyrae", "EB/EW"])
 def test_ml_contaminants_above_half_are_removed(config, label):
     probability = json.dumps([dict(classifier_name="test_lc", classifier_version="v1", class_name=label, probability=.51)])
     review, top, _, _ = s.evaluate(named_target(ml_probabilities=probability), lightcurve(), config, ASOF)
@@ -914,7 +914,8 @@ def test_missing_ml_is_kept_but_never_requested_is_marked_pending(config):
     pending=s.evaluate(named_target(ml_status='not_requested'),data,config,ASOF)[0]
     missing=s.evaluate(named_target(ml_status='no_classifications'),data,config,ASOF)[0]
     assert pending.selected.iloc[0] and missing.selected.iloc[0]
-    assert not pending.observing_eligible.iloc[0]
+    assert pending.observing_eligible.iloc[0]
+    assert 'ML_lookup_pending_kept' in pending.review_flags.iloc[0]
     assert missing.observing_eligible.iloc[0]
 
 
@@ -938,7 +939,7 @@ def test_ml_rejection_fetches_replacements_without_resurrecting_contaminants(con
         result=candidates.copy();called.extend(requested_keys)
         for index,row in result.iterrows():
             if row.object_key in requested_keys:
-                label='AGN' if row.object_key in bad else 'SN Ia'
+                label='QSO' if row.object_key in bad else 'SN Ia'
                 result.loc[index,'ml_status']='available'
                 result.loc[index,'ml_probabilities']=json.dumps([dict(classifier_name='test',class_name=label,probability=.99)])
         return result,pd.DataFrame(),pd.DataFrame()
@@ -1044,19 +1045,20 @@ def test_observing_csv_ranks_are_contiguous_after_brightness_filter(config):
     assert review.loc[first,'rank']==1
 
 
-def test_known_tde_ml_conflict_is_explicit_and_not_silently_overridden(config,tmp_path):
+def test_known_tde_with_ml_agn_is_retained_and_probabilities_are_saved(config,tmp_path):
     probabilities=[dict(classifier_name='stamp_model',classifier_version='201',class_name='AGN',probability=.77)]
     candidates=named_target(known_tde_match=True,ml_status='available',ml_probabilities=json.dumps(probabilities))
     phot=lightcurve()
     review,top,bins,colours=s.evaluate(candidates,phot,config,ASOF)
-    assert not review.selected.iloc[0]
-    assert review.classification_conflict.iloc[0]=='known_TDE_with_ML_contaminant_veto'
+    assert review.selected.iloc[0] and review.observing_eligible.iloc[0]
+    assert not review.ml_veto.iloc[0]
+    assert review.classification_conflict.iloc[0]==''
     result=s.export_run(tmp_path,review,top,bins,phot,colours,pd.DataFrame(),pd.DataFrame(),pd.DataFrame(),config,
                         s.Runtime(config,tmp_path/'cache'),datetime.now(timezone.utc),'replay',ASOF,
                         ml_probabilities=pd.DataFrame())
     conflicts=pd.read_csv(tmp_path/result['paths']['classification_conflicts'])
     saved=pd.read_csv(tmp_path/result['paths']['ml_probabilities'])
-    assert len(conflicts)==1 and saved.probability.iloc[0]==.77
+    assert len(conflicts)==0 and saved.probability.iloc[0]==.77
 
 
 @pytest.mark.parametrize('classification',['CV','CV/Nova','Nova','YSO','Variable Star','LBV','Impostor-SN','QSO','BL Lac'])
@@ -1076,3 +1078,125 @@ def test_weak_consistent_brightening_is_possible_rise_and_ranks_above_flat(confi
     review,top,_,_=s.evaluate(pd.concat([weak,flat]),pd.concat(parts),config,ASOF)
     assert review.set_index('object_key').loc['TNS:example','trend']=='possible_rise'
     assert review.selected.all() and top.object_key.iloc[0]=='TNS:example'
+
+
+@pytest.mark.parametrize('survey',['LSST','ZTF'])
+@pytest.mark.parametrize('label',['AGN','SN','NT','Unknown','Unclassified'])
+def test_ml_agn_sn_nt_and_unknown_are_kept_in_both_surveys(config,survey,label):
+    record=dict(classifier_name='model',classifier_version='1',class_name=label,probability=.99,survey=survey)
+    review,_,_,_=s.evaluate(named_target(ml_status='available',ml_probabilities=json.dumps([record])),lightcurve(survey=survey),config,ASOF)
+    assert review.selected.iloc[0] and review.observing_eligible.iloc[0]
+    assert not review.ml_veto.iloc[0]
+
+
+@pytest.mark.parametrize('survey',['LSST','ZTF'])
+def test_ml_vs_above_half_is_rejected_in_both_surveys(config,survey):
+    record=dict(classifier_name='model',class_name='VS',probability=.8,survey=survey)
+    review,_,_,_=s.evaluate(named_target(ml_probabilities=json.dumps([record])),lightcurve(survey=survey),config,ASOF)
+    assert not review.selected.iloc[0] and review.ml_veto.iloc[0]
+
+
+def test_no_tde_class_in_lsst_is_neutral_and_tde_bonus_is_tiny(config):
+    base=s.evaluate(named_target(),lightcurve(),config,ASOF)[0].combined_score.iloc[0]
+    agn=json.dumps([dict(classifier_name='stamp_classifier_rubin_beta',classifier_version='201',class_name='AGN',probability=.99,survey='LSST')])
+    result=s.evaluate(named_target(ml_probabilities=agn),lightcurve(),config,ASOF)[0]
+    assert result.selected.iloc[0] and result.combined_score.iloc[0]==pytest.approx(base)
+    tde=json.dumps([dict(classifier_name='lc_classifier_BHRF_forced_phot',classifier_version='2.1.0',class_name='TDE',probability=.8,survey='ZTF')])
+    result=s.evaluate(named_target(ml_probabilities=tde),lightcurve(),config,ASOF)[0]
+    assert result.combined_score.iloc[0]-base==pytest.approx(.008)
+
+
+def test_preferred_models_ignore_obsolete_versions_and_conditional_branches(config):
+    records=[dict(classifier_name='lc_classifier_BHRF_forced_phot',classifier_version='2.1.0',class_name='AGN',probability=.9,survey='ZTF'),
+             dict(classifier_name='lc_classifier_BHRF_forced_phot',classifier_version='2.0.0',class_name='QSO',probability=.99,survey='ZTF'),
+             dict(classifier_name='lc_classifier_BHRF_forced_phot_transient',classifier_version='2.1.0',class_name='TDE',probability=.99,survey='ZTF')]
+    result=s.ml_assessment(dict(ml_probabilities=json.dumps(records)),config)
+    assert not result['ml_veto'] and not result['ml_tde_class_available']
+    assert result['ml_record_count']==1
+
+
+def test_ea_ep_annotations_cannot_change_this_selectors_ranking(config):
+    base=s.evaluate(named_target(),lightcurve(),config,ASOF)[0].combined_score.iloc[0]
+    config['ranking'].update(ea_bonus=.9,ep_bonus=.9)
+    result=s.evaluate(named_target(ea_match=True,ep_match=True),lightcurve(),config,ASOF)[0]
+    assert result.combined_score.iloc[0]==pytest.approx(base)
+
+
+def test_expired_ml_budget_cannot_empty_an_otherwise_valid_target_list(config,tmp_path,monkeypatch):
+    candidates,phot,histories,reports=s.demo_data(config,ASOF)
+    candidates['ml_status']='not_requested';candidates['ml_probabilities']='[]'
+    runtime=s.Runtime(config,tmp_path/'cache')
+    runtime.started-=config['runtime']['max_runtime_seconds']+1
+    monkeypatch.setattr(s,'fetch_ml',lambda *a,**k:pytest.fail('Expired run tried an ML network stage'))
+    _,review,top,bins,colours,_,_=s.screen_shortlist_ml(candidates,phot,histories,runtime,ASOF)
+    assert len(s.observing_top(review,config))==30
+    assert any(issue['stage']=='ML coverage' for issue in runtime.issues)
+    output=s.export_run(tmp_path,review,top,bins,phot,colours,reports,histories,pd.DataFrame(),config,runtime,
+                        datetime.now(timezone.utc),'live',ASOF)
+    assert output['targets']==30 and not output['target_schema_issues']
+    assert not output['collector_marker_written']
+
+
+@pytest.mark.parametrize('seconds_left',[900.,60.])
+def test_live_ml_precedes_tns_and_tns_reserves_output_time(config,tmp_path,monkeypatch,seconds_left):
+    config['discovery'].update(surveys=['LSST'],tns_seeds=False)
+    config['tns']['photometry']=True
+    calls=[]
+    monkeypatch.setattr(s,'download_tns',lambda *a:pd.DataFrame())
+    class Broker:
+        def __init__(self,*a):self.calls=0;self.audit=[]
+        def query_pages(self,**k):
+            return [dict(object_id='1234567',ra=10.,dec=0.,n_alerts=2,sherlock='NT',sep_arcsec=.1,tns_name='2026one',
+                         first_native=ASOF-2,last_native=ASOF-.2,latest_flux_njy=100000.)],dict(possibly_truncated=False)
+        def cached_object(self,*a):
+            return dict(diaObjectId='1234567',diaSourcesList=[dict(band='g',midpointMjdTai=ASOF-age,
+                        psfFlux=100000.,psfFluxErr=1000.,diaSourceId=i) for i,age in enumerate((2.,.2))]),True
+    monkeypatch.setattr(s,'BoundedLasair',Broker)
+    def classify(candidates,phot,histories,runtime,asof):
+        calls.append('ML')
+        return candidates,*s.evaluate(candidates,phot,config,asof,histories),None,None
+    def tns(*a,**k):
+        calls.append('TNS')
+        return dict(objname='2026one',radeg=10.,decdeg=0.,photometry=[],object_type='',name_prefix='AT')
+    monkeypatch.setattr(s,'screen_shortlist_ml',classify)
+    monkeypatch.setattr(s,'tns_object',tns)
+    runtime=s.Runtime(config,tmp_path)
+    runtime.started-=config['runtime']['max_runtime_seconds']-seconds_left
+    s.live_data(config,ROOT,runtime,ASOF)
+    assert calls[0]=='ML'
+    assert ('TNS' in calls)==(seconds_left>config['runtime']['reserve_output_seconds'])
+
+
+def test_saved_run_recovery_avoids_discovery_reuses_cutoff_and_requests_only_top10(config,tmp_path,monkeypatch):
+    source=tmp_path/'failed_run';source.mkdir()
+    candidates,phot,_,_=s.demo_data(config,ASOF)
+    candidates['ml_status']='not_requested';candidates['ml_probabilities']='[]'
+    candidates.to_csv(source/'candidate_audit.csv',index=False)
+    phot.to_csv(source/'combined_photometry.csv',index=False)
+    s.atomic_text(source/'original_draft.yaml',yaml.safe_dump({'prototype':{'search_end_mjd_utc':ASOF}}))
+    s.json_file(source/'validation.json',{'metadata':'original_draft.yaml','source_issues':[]})
+    monkeypatch.setattr(s,'live_data',lambda *a,**k:pytest.fail('Recovery repeated discovery'))
+    def classify(candidates,review,runtime,requested_keys=None,deadline=None):
+        result=candidates.copy()
+        for index,row in result.iterrows():
+            if row.object_key in requested_keys:
+                result.loc[index,'ml_status']='available'
+                result.loc[index,'ml_probabilities']=json.dumps([dict(classifier_name='model',class_name='AGN',probability=.99)])
+        return result,pd.DataFrame(),pd.DataFrame()
+    monkeypatch.setattr(s,'fetch_ml',classify)
+    submissions=[]
+    def atlas(candidates,top,runtime,asof,submit=False,collect=True):
+        assert asof==ASOF
+        if submit:submissions.extend(top.object_key.head(runtime.config['atlas']['top_n']))
+        return s.empty_photometry(),pd.DataFrame(columns=['object_key','state','detail'])
+    monkeypatch.setattr(s,'atlas_histories',atlas)
+    status=s.main(['--mode','live','--recover-run',str(source),'--config',str(ROOT/'config.yaml'),
+                   '--output-root',str(tmp_path/'outputs'),'--cache-dir',str(tmp_path/'cache')])
+    assert status==0
+    folder=next((tmp_path/'outputs').iterdir())
+    validation=json.loads((folder/'validation.json').read_text())
+    ranked=pd.read_csv(folder/validation['paths']['ranked_candidates'])
+    assert validation['targets']==30 and len(submissions)==10
+    assert len(ranked)==30 and ranked.ml_veto.eq(False).all()
+    assert validation['events'][0]['stage']=='saved_run_recovery'
+    assert not validation['collector_marker_written']

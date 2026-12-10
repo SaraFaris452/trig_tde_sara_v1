@@ -41,7 +41,7 @@ from astropy.time import Time
 from astropy.utils import iers
 from dotenv import load_dotenv
 iers.conf.auto_download = False
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 LOG = logging.getLogger("trig_tde_sara")
 ENDPOINTS = {"LSST": "https://api.lasair.lsst.ac.uk/api", "ZTF": "https://lasair-ztf.lsst.ac.uk/api"}
 DEFAULTS = {
@@ -66,24 +66,29 @@ DEFAULTS = {
              "max_current_mag_age_days": 3., "dec_min": -90., "dec_max": 90.},
     "ranking": {"top_n": 30, "colour_weight": .5, "rise_weight": .5,
                 "colour_scale_mag": .15, "rise_scale_mag_per_day": .05,
-                "ea_bonus": .03, "ep_bonus": 0., "tde_bonus": .05,
+                "ea_bonus": 0., "ep_bonus": 0., "tde_bonus": .01,
                 "order": "blue_rising_first", "long_rise_bonus": .03, "long_rise_min_days": 15.},
-    "context": {"ea_file": "data/ea_spectroscopic.csv", "ea_radius_arcsec": 2.,
-                "known_tde_file": "data/known_tdes.csv", "known_tde_radius_arcsec": 1.,
-                "agn_file": None, "ep_file": "data/ep_notices.jsonl", "ep_max_dt_days": 30.},
+    "context": {"ea_file": None, "ea_radius_arcsec": 2.,
+                "known_tde_file": None, "known_tde_radius_arcsec": 1.,
+                "agn_file": None, "ep_file": None, "ep_max_dt_days": 30.},
     "tns": {"photometry": True, "trusted_difference_instruments": [], "band_map": {},
-            "cache_hours": 24., "min_request_interval_seconds": 3., "max_new_objects": 30},
-    "ml": {"enabled": True, "max_targets": 240, "max_seconds": 180., "cache_hours": 24., "contaminant_probability": .5,
-           "contaminant_classes": ["AGN", "QSO", "Quasar", "Blazar", "BL Lac", "CV", "CV/Nova", "Nova", "YSO",
-                                   "VS", "Variable Star", "LPV", "Mira", "SR", "RRL", "RR Lyrae", "RRab", "RRc",
-                                   "CEP", "Cepheid", "DSCT", "delta Scuti", "EA", "EB/EW", "ECL", "EB", "EW"]},
+            "cache_hours": 24., "min_request_interval_seconds": 3., "max_new_objects": 30, "max_seconds": 90.},
+    "ml": {"enabled": True, "max_targets": 240, "max_seconds": 90., "cache_hours": 24., "contaminant_probability": .5,
+           "contaminant_classes": ["QSO", "Quasar", "Blazar", "BL Lac", "CV", "CV/Nova", "Nova", "YSO",
+                                   "VS", "Variable Star", "LPV", "Mira", "SR", "RRL", "RR Lyrae", "RRab", "RRc", "RRLab", "RRLc",
+                                   "CEP", "Cepheid", "DSCT", "delta Scuti", "EA", "EB/EW", "ECL", "EB", "EW"],
+           "lightcurve_classifier_priority": ["lc_classifier_BHRF_forced_phot", "LC_classifier_BHRF_forced_phot(beta)",
+                                              "LC_classifier_ATAT_forced_phot(beta)", "lc_classifier"],
+           "stamp_classifier_priority": ["stamp_classifier_rubin_beta_20260421", "stamp_classifier_rubin_beta",
+                                         "stamp_classifier_2025_beta", "stamp_classifier"]},
     "atlas": {"enabled": True, "top_n": 10, "lookback_days": 120., "refresh_days": 1.,
               "max_pending_checks": 10},
     "observing": {"cadence": "dark_1x4", "n_exposures": 4, "dark_only": True,
                   "fiber_type": "BOSS", "ir_brightness": "F", "ir_policy_confirmed": False,
                   "valid_days": 2., "search_radius": 1.},
     "runtime": {"output_root": "outputs", "cache_dir": "cache", "hourly_budget": 85,
-                "request_budget": 80, "history_cache_hours": 168., "timeout_seconds": 30, "max_runtime_seconds": 1050},
+                "request_budget": 80, "history_cache_hours": 168., "timeout_seconds": 30, "max_runtime_seconds": 1050,
+                "reserve_output_seconds": 120.},
     "alerce": {"enabled": True, "lookback_days": 120., "cache_hours": 24.,
                "workers": 12, "min_interval_seconds": .5, "max_requests": 1200, "max_lag_days": 1., "max_seconds": 480.},
 }
@@ -129,8 +134,8 @@ def read_config(path=None):
                 "ranking": ["colour_scale_mag", "rise_scale_mag_per_day", "long_rise_min_days"],
                 "discovery": ["lookback_days", "pool_days", "crossmatch_radius_arcsec"],
                 "atlas": ["lookback_days", "refresh_days"], "observing": ["valid_days", "search_radius"],
-                "runtime": ["timeout_seconds", "max_runtime_seconds", "history_cache_hours"],
-                "tns": ["cache_hours", "min_request_interval_seconds"], "ml": ["cache_hours", "max_seconds"],
+                "runtime": ["timeout_seconds", "max_runtime_seconds", "history_cache_hours", "reserve_output_seconds"],
+                "tns": ["cache_hours", "min_request_interval_seconds", "max_seconds"], "ml": ["cache_hours", "max_seconds"],
                 "alerce": ["lookback_days", "cache_hours", "min_interval_seconds", "max_lag_days", "max_seconds"]}
     for section, names in positive.items():
         for name in names:
@@ -625,8 +630,37 @@ def add_context(candidates, config, root):
     return d
 
 
+def selected_ml_records(records, config):
+    """Use a preferred full light-curve model and latest stamp model per source.
+
+    Keep all raw probabilities in the audit. Conditional taxonomy branches and
+    superseded model versions do not independently veto or boost a target.
+    """
+    grouped = defaultdict(list)
+    for record in records:
+        if isinstance(record, dict):
+            grouped[str(record.get("native_key") or record.get("survey") or "unspecified")].append(record)
+    chosen = []
+    for group in grouped.values():
+        picked = []
+        for option in ("lightcurve_classifier_priority", "stamp_classifier_priority"):
+            for model in config["ml"][option]:
+                matches = [r for r in group if r.get("classifier_name", r.get("classifier")) == model]
+                if matches:
+                    version = lambda r: tuple(int(n) for n in re.findall(r"\d+", str(r.get("classifier_version", ""))))
+                    newest = max(version(r) for r in matches)
+                    picked.extend(r for r in matches if version(r) == newest)
+                    break
+        if not picked:
+            # Explicit locally supplied classifiers retain their named records;
+            # branch-only probabilities cannot be treated as overall scores.
+            picked = [r for r in group if not str(r.get("classifier_name", "")).endswith(("_top", "_transient", "_stochastic", "_periodic"))]
+        chosen.extend(picked)
+    return chosen
+
+
 def ml_assessment(target, config):
-    """Keep SN predictions and absent ML; veto explicit contaminants only."""
+    """Keep ML AGN, SN, NT and absent predictions in both survey streams."""
     payload = target.get("ml_probabilities", "[]")
     try:
         records = json.loads(payload) if isinstance(payload, str) else payload
@@ -636,7 +670,7 @@ def ml_assessment(target, config):
     normalise = lambda value: re.sub(r"[^A-Z0-9]", "", str(value).upper())
     contaminants = {normalise(x) for x in config["ml"]["contaminant_classes"]}
     rejected, usable, tde = [], [], []
-    for record in records:
+    for record in selected_ml_records(records, config):
         if not isinstance(record, dict):
             continue
         label = str(record.get("class_name", record.get("class", "")))
@@ -647,14 +681,16 @@ def ml_assessment(target, config):
             continue
         usable.append(record)
         name = normalise(label)
-        if name in contaminants and probability > config["ml"]["contaminant_probability"]:
+        protected = name in {"AGN", "NT", "UNKNOWN", "UNCLASSIFIED"} or name.startswith("SN") or name.startswith("SLSN")
+        if not protected and name in contaminants and probability > config["ml"]["contaminant_probability"]:
             rejected.append(f"{label}={probability:.3f} ({classifier}, {record.get('classifier_version', 'version unavailable')})")
         if name in {"TDE", "TIDALDISRUPTIONEVENT"}:
             tde.append(probability)
     return {"ml_veto": bool(rejected), "ml_veto_detail": "; ".join(rejected),
             "ml_status": "available" if usable else str(target.get("ml_status") or "unavailable"),
             "ml_tde_probability": max(tde) if tde else np.nan,
-            "ml_tde_class_available": bool(tde), "ml_record_count": len(usable)}
+            "ml_tde_class_available": bool(tde), "ml_record_count": len(usable),
+            "ml_used_classifiers": json.dumps(sorted({str(r.get("classifier_name", r.get("classifier", ""))) + ":" + str(r.get("classifier_version", "")) for r in usable}))}
 
 
 def normalise_ml_records(payload, inherited=None):
@@ -796,7 +832,7 @@ def screen_shortlist_ml(candidates, photometry, histories, runtime, as_of):
             attempted.add(row["object_key"])
     calls = 0
     deadline = min(time.monotonic() + config["ml"]["max_seconds"],
-                   runtime.started + config["runtime"]["max_runtime_seconds"] - 30.)
+                   runtime.started + config["runtime"]["max_runtime_seconds"] - config["runtime"]["reserve_output_seconds"])
     while True:
         review, top, bins, colours = evaluate(candidates, photometry, config, as_of, histories)
         if not config["ml"]["enabled"]:
@@ -991,9 +1027,10 @@ def evaluate(candidates, photometry, config, as_of, history_status=None):
         rate = trend["rise_rate"]
         rise_strength = .25 if trend["trend"] == "possible_rise" else .5
         rise_score = .5 + rise_strength * np.exp(-rate / r["rise_scale_mag_per_day"]) if trend["trend"] in {"rising", "possible_rise", "mixed"} and np.isfinite(rate) and rate > 0 else .5
-        tde_bonus = r["tde_bonus"] * ml["ml_tde_probability"] if ml["ml_tde_class_available"] else 0.
+        tde_bonus = min(r["tde_bonus"], .01) * ml["ml_tde_probability"] if ml["ml_tde_class_available"] else 0.
         duration_bonus = r["long_rise_bonus"] if duration["long_rise_supported"] else 0.
-        bonus = r["ea_bonus"] * truth(target.get("ea_match")) + r["ep_bonus"] * truth(target.get("ep_match")) + tde_bonus + duration_bonus
+        # E+A/EP belong to separate selectors. Old settings cannot alter merit.
+        bonus = tde_bonus + duration_bonus
         combined_score = float(np.clip(r["colour_weight"] * colour_score + r["rise_weight"] * rise_score + bonus, 0, 1))
         ranking_tier = (5 if unassessed else 0 if colour["measured_blue"] and trend["trend"] == "rising" else
                         1 if colour["measured_blue"] and (trend["trend"] in {"mixed", "possible_rise"} or duration["long_rise_supported"]) else
@@ -1008,8 +1045,6 @@ def evaluate(candidates, photometry, config, as_of, history_status=None):
         elif brightness["latest_mag"] > c["mag_limit"] + 1e-8:
             observing_reasons.append("newest detection fainter than observing limit")
         brightness_eligible = not observing_reasons
-        if config["ml"]["enabled"] and ml["ml_status"] in {"not_requested", "deferred", "deferred_time_budget"}:
-            observing_reasons.append("ML lookup pending; not yet checked")
         rows.append({**target, **trend, **ml, **brightness, **colour, **duration,
             "selected": not reasons, "reasons": "; ".join(reasons),
             "observing_eligible": not reasons and not observing_reasons,
@@ -2028,7 +2063,8 @@ def alerce_histories(native, canonical, aliases, runtime, as_of):
     pending = {}
     exhausted = False
     deadline = min(time.monotonic() + options["max_seconds"],
-                   runtime.started + runtime.config["runtime"]["max_runtime_seconds"] - 240.)
+                   runtime.started + runtime.config["runtime"]["max_runtime_seconds"] -
+                   max(240., runtime.config["ml"]["max_seconds"] + runtime.config["tns"]["max_seconds"] + runtime.config["runtime"]["reserve_output_seconds"]))
     with ThreadPoolExecutor(max_workers=options["workers"]) as executor:
         while pending or not exhausted:
             while not exhausted and len(pending) < options["workers"]:
@@ -2435,9 +2471,16 @@ def live_data(config, root, runtime, as_of):
     json_file(runtime.cache / "history_progress.json", progress)
     if config["tns"]["photometry"]:
         native_data = clean_photometry(pd.concat(histories, ignore_index=True)) if histories else empty_photometry()
-        preliminary, _, _, _ = evaluate(canonical, native_data, config, as_of, pd.DataFrame(status))
+        # ML must have a turn before optional TNS enrichment can spend the
+        # remaining budget. Unknown/deferred ML never blocks target export.
+        if config["ml"]["enabled"]:
+            canonical, preliminary, _, _, _, _, _ = screen_shortlist_ml(canonical, native_data, pd.DataFrame(status), runtime, as_of)
+        else:
+            preliminary, _, _, _ = evaluate(canonical, native_data, config, as_of, pd.DataFrame(status))
         tns_priority = set(ranked_provisional(preliminary).head(config["tns"]["max_new_objects"]).object_key)
         tns_blocked = False
+        tns_deadline = min(time.monotonic() + config["tns"]["max_seconds"],
+                           runtime.started + config["runtime"]["max_runtime_seconds"] - config["runtime"]["reserve_output_seconds"])
         tns_cache = runtime.cache / "tns_objects"
         for idx, row in canonical.iterrows():
             name = row.get("tns_name", "")
@@ -2453,8 +2496,10 @@ def live_data(config, root, runtime, as_of):
                         tns_state = "cached_stale"
                 except (ValueError, AccessError, OSError):
                     payload = None
-            if selected and not tns_blocked:
+            if selected and not tns_blocked and (payload is None or tns_state == "cached_stale"):
                 try:
+                    if time.monotonic() >= tns_deadline:
+                        raise BudgetExceeded("TNS enrichment deferred to preserve output time; cached photometry retained")
                     runtime.check_time()
                     payload = tns_object(name, tns_cache, cache_hours=config["tns"]["cache_hours"],
                                          min_interval=config["tns"]["min_request_interval_seconds"])
@@ -2691,8 +2736,8 @@ def export_run(folder, review, top, bins, photometry, colours, reports, history_
     selector = config["selector"]
     if mode != "live":
         publication_issues.append("Offline replay of saved observations; not a current live run" if mode == "replay" else "Synthetic demo run")
-    if any(event.get("stage") == "ATLAS_refresh" for event in runtime.events):
-        publication_issues.append("ATLAS refresh reused earlier discovery and TNS classifications")
+    if any(event.get("stage") in {"ATLAS_refresh", "saved_run_recovery"} for event in runtime.events):
+        publication_issues.append("Saved-input recovery/refresh reused earlier discovery and TNS classifications")
     if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", selector["repo"]):
         publication_issues.append("Real GitHub repository URL has not been configured")
     if not config["observing"]["ir_policy_confirmed"]:
@@ -2832,6 +2877,7 @@ def main(argv=None):
     parser.add_argument("--mode", choices=["demo", "live", "replay"], default="live")
     parser.add_argument("--replay-run", help="Saved run directory for --mode replay; original UTC cutoff is reused")
     parser.add_argument("--refresh-run", help="Reuse saved discovery, collect ready ATLAS results and rerank; ML may be checked for replacements")
+    parser.add_argument("--recover-run", help="Recover a saved run at its original cutoff: reuse histories, check ML and request/reuse top-10 ATLAS jobs")
     parser.add_argument("--config", default=str(Path(__file__).with_name("config.yaml")))
     parser.add_argument("--env-file", default=os.getenv("TDE_ENV_FILE", "~/TDE_private/credentials.env"))
     parser.add_argument("--output-root")
@@ -2852,6 +2898,10 @@ def main(argv=None):
             if not args.replay_run:
                 raise ValueError("--mode replay requires --replay-run")
             replay = replay_inputs(args.replay_run, explicit_cutoff)
+        if args.recover_run:
+            if args.mode != "live" or args.replay_run or args.refresh_run:
+                raise ValueError("--recover-run requires live mode without replay/refresh")
+            refreshed = replay_inputs(args.recover_run, explicit_cutoff)
         if args.refresh_run:
             if args.mode != "live" or args.replay_run:
                 raise ValueError("--refresh-run requires live mode, without --replay-run")
@@ -2869,7 +2919,7 @@ def main(argv=None):
         folder.mkdir(parents=True, exist_ok=False)
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
             handlers=[logging.StreamHandler(), logging.FileHandler(folder / "run.log")], force=True)
-        as_of = replay[4] if replay else explicit_cutoff if explicit_cutoff is not None else float(Time(started).mjd)
+        as_of = replay[4] if replay else refreshed[4] if args.recover_run else explicit_cutoff if explicit_cutoff is not None else float(Time(started).mjd)
         runtime = Runtime(config, cache)
         with run_lock(cache):
             if replay:
@@ -2882,7 +2932,8 @@ def main(argv=None):
             elif refreshed:
                 candidates, photometry, histories, reports, _, previous = refreshed
                 runtime.issues.extend(previous.get("source_issues", []))
-                runtime.events.append({"stage": "ATLAS_refresh", "source_run": str(Path(args.refresh_run).resolve()),
+                source_run = args.recover_run or args.refresh_run
+                runtime.events.append({"stage": "saved_run_recovery" if args.recover_run else "ATLAS_refresh", "source_run": str(Path(source_run).resolve()),
                                        "new_lasair_calls": 0, "new_tns_calls": 0})
             else:
                 candidates, photometry, histories, reports = live_data(config, root, runtime, as_of)
@@ -2894,19 +2945,21 @@ def main(argv=None):
                     photometry = clean_photometry(pd.concat([photometry, extra], ignore_index=True))
             review, top, bins, colours = evaluate(candidates, photometry, config, as_of, histories)
             ml_probabilities = ml_status = None
-            if args.mode == "live":
+            if args.mode == "live" and config["ml"]["enabled"]:
                 candidates, review, top, bins, colours, ml_probabilities, ml_status = screen_shortlist_ml(
                     candidates, photometry, histories, runtime, as_of)
-            baseline, pre_atlas, _, _ = evaluate(candidates, pre_atlas_photometry, config, as_of, histories)
+            if photometry is pre_atlas_photometry:
+                baseline, pre_atlas = review, top.copy()
+            else:
+                baseline, pre_atlas, _, _ = evaluate(candidates, pre_atlas_photometry, config, as_of, histories)
             baseline_ranks = baseline.set_index("object_key")["rank"]
             if refreshed:
                 baseline_ranks = candidates.set_index("object_key")["rank"].map(number) if "rank" in candidates else baseline_ranks
-                if (Path(args.refresh_run) / "pre_atlas_ranked_candidates.csv").exists():
-                    pre_atlas = pd.read_csv(Path(args.refresh_run) / "pre_atlas_ranked_candidates.csv", dtype=str, keep_default_na=False)
-            if args.mode == "live" and config["atlas"]["enabled"] and not refreshed:
+                source_run = args.recover_run or args.refresh_run
+                if (Path(source_run) / "pre_atlas_ranked_candidates.csv").exists():
+                    pre_atlas = pd.read_csv(Path(source_run) / "pre_atlas_ranked_candidates.csv", dtype=str, keep_default_na=False)
+            if args.mode == "live" and config["atlas"]["enabled"] and (not refreshed or args.recover_run):
                 atlas_pool = ranked_provisional(review)
-                if config["ml"]["enabled"]:
-                    atlas_pool = atlas_pool[~atlas_pool.ml_status.isin(["not_requested", "deferred", "deferred_time_budget"])]
                 _, submitted = atlas_histories(candidates, atlas_pool, runtime, as_of, submit=True, collect=False)
                 atlas = pd.concat([atlas, submitted], ignore_index=True)
             review["pre_atlas_rank"] = review.object_key.map(baseline_ranks)
@@ -2924,6 +2977,8 @@ def main(argv=None):
             LOG.info("All demo targets are synthetic. No network requests or ATLAS jobs were made.")
         elif args.mode == "replay":
             LOG.info("Replayed saved observations at the original cutoff. No network requests or ATLAS jobs were made.")
+        elif args.recover_run:
+            LOG.info("Recovered saved observations at their original cutoff; no discovery or TNS requests. ML checked within budget; top ATLAS requests reused/submitted without waiting.")
         elif refreshed:
             LOG.info("Refreshed ATLAS and reranked saved candidates; no new discovery, TNS requests or ATLAS submissions. ML lookups may check replacements.")
         if runtime.issues:
