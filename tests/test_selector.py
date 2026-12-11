@@ -431,6 +431,7 @@ def test_replay_keeps_identifiers_cutoff_and_source_issues_without_network(confi
     photometry["origin_object_id"] = original_id
     candidates.to_csv(source / "candidate_audit.csv", index=False)
     photometry.to_csv(source / "combined_photometry.csv", index=False)
+    pd.DataFrame([dict(object_key=candidates.object_key.iloc[0], state="queued", detail="saved request")]).to_csv(source / "atlas_status.csv", index=False)
     s.atomic_text(source / "original_draft.yaml", yaml.safe_dump({"prototype": {"search_end_mjd_utc": ASOF}}))
     s.json_file(source / "validation.json", {"metadata": "original_draft.yaml",
                 "source_issues": [{"stage": "original run", "detail": "History cap reached"}]})
@@ -450,6 +451,7 @@ def test_replay_keeps_identifiers_cutoff_and_source_issues_without_network(confi
     assert not validation["collector_marker_written"]
     assert validation["source_issues"][0]["detail"] == "History cap reached"
     assert "trend_series" in validation["paths"]
+    assert pd.read_csv(runs[0] / "atlas_status.csv").state.tolist() == ["queued"]
 
 
 def test_explicit_replay_cutoff_accepts_iso_offsets_and_utc_z():
@@ -1200,7 +1202,7 @@ def test_expired_ml_budget_cannot_empty_an_otherwise_valid_target_list(config,tm
     assert not output['collector_marker_written']
 
 
-@pytest.mark.parametrize('seconds_left',[900.,60.])
+@pytest.mark.parametrize('seconds_left',[900.,200.,60.])
 def test_live_ml_precedes_tns_and_tns_reserves_output_time(config,tmp_path,monkeypatch,seconds_left):
     config['discovery'].update(surveys=['LSST'],tns_seeds=False)
     config['tns']['photometry']=True
@@ -1227,7 +1229,8 @@ def test_live_ml_precedes_tns_and_tns_reserves_output_time(config,tmp_path,monke
     runtime.started-=config['runtime']['max_runtime_seconds']-seconds_left
     s.live_data(config,ROOT,runtime,ASOF)
     assert calls[0]=='ML'
-    assert ('TNS' in calls)==(seconds_left>config['runtime']['reserve_output_seconds'])
+    reserve = config['runtime']['reserve_output_seconds'] + config['runtime']['reserve_atlas_seconds']
+    assert ('TNS' in calls)==(seconds_left>reserve)
 
 
 def test_saved_run_recovery_avoids_discovery_reuses_cutoff_and_requests_only_top10(config,tmp_path,monkeypatch):
@@ -1300,3 +1303,135 @@ def test_2026wlj_saved_atat_cv_score_is_kept_at_point_three(config):
     assert not s.ml_assessment(dict(ml_probabilities=json.dumps(records)),config)['ml_veto']
     config['ml']['stellar_probability']=.2
     assert s.ml_assessment(dict(ml_probabilities=json.dumps(records)),config)['ml_veto']
+
+
+def write_ml_cache(folder, key, records, status='available'):
+    import hashlib
+    path=folder/'ml'/(hashlib.sha256(key.encode()).hexdigest()+'.json')
+    path.parent.mkdir(parents=True,exist_ok=True)
+    s.json_file(path,dict(status=status,probabilities=records,fetched_utc=datetime.now(timezone.utc).isoformat()))
+    return path
+
+
+def test_cached_stellar_veto_applies_even_when_ml_run_budget_has_expired(config,tmp_path,monkeypatch):
+    data=named_target(native_keys='ZTF:ZTF26cached',ml_status='not_requested',ml_probabilities='[]')
+    records=[dict(classifier_name='stamp_classifier',classifier_version='1',class_name='SN',probability=.99),
+             dict(classifier_name='LC_classifier_ATAT_forced_phot(beta)',classifier_version='1.0.0',class_name='CV/Nova',probability=.9999)]
+    write_ml_cache(tmp_path,'ZTF:ZTF26cached',records)
+    runtime=s.Runtime(config,tmp_path)
+    runtime.started-=config['runtime']['max_runtime_seconds']+1
+    monkeypatch.setattr(s,'fetch_ml',lambda *a,**k:pytest.fail('Fresh cached stellar veto tried a new lookup'))
+    _,review,_,_,_,_,_=s.screen_shortlist_ml(data,lightcurve(),pd.DataFrame(),runtime,ASOF)
+    assert not review.selected.iloc[0]
+    assert review.ml_status.iloc[0]=='available' and review.ml_veto.iloc[0]
+    assert 'CV/Nova' in review.ml_veto_detail.iloc[0]
+    assert any(e['stage']=='ML cache' and e['new_http_calls']==0 for e in runtime.events)
+
+
+def test_cached_no_classifications_stays_allowed_without_http(config,tmp_path,monkeypatch):
+    data=named_target(native_keys='LSST:1234567',ml_status='not_requested',ml_probabilities='[]')
+    write_ml_cache(tmp_path,'LSST:1234567',[],status='no_classifications')
+    runtime=s.Runtime(config,tmp_path)
+    monkeypatch.setattr(s,'fetch_ml',lambda *a,**k:pytest.fail('Known unavailable ML should use the fresh cached status'))
+    _,review,_,_,_,_,_=s.screen_shortlist_ml(data,lightcurve(),pd.DataFrame(),runtime,ASOF)
+    assert review.selected.iloc[0] and not review.ml_veto.iloc[0]
+    assert review.ml_status.iloc[0]=='no_classifications'
+
+
+def test_expired_cached_scores_are_not_presented_as_fresh(config,tmp_path):
+    import os,time
+    records=[dict(classifier_name='model',classifier_version='1',class_name='CV/Nova',probability=.99)]
+    path=write_ml_cache(tmp_path,'ZTF:ZTF26cached',records)
+    stale=time.time()-config['ml']['cache_hours']*3600-10
+    os.utime(path,(stale,stale))
+    data=named_target(native_keys='ZTF:ZTF26cached',ml_status='not_requested',ml_probabilities='[]')
+    result=s.load_cached_ml(data,s.Runtime(config,tmp_path))
+    assert result.ml_status.iloc[0]=='not_requested' and result.ml_probabilities.iloc[0]=='[]'
+
+
+def test_photometric_evaluation_does_not_spend_the_ml_request_allowance(config,tmp_path,monkeypatch):
+    clock={'now':1000.};calls=[]
+    monkeypatch.setattr(s.time,'monotonic',lambda:clock['now'])
+    original=s.evaluate
+    def costly(*args,**kwargs):
+        clock['now']+=config['ml']['max_seconds']+1
+        return original(*args,**kwargs)
+    def classify(candidates,review,runtime,requested_keys=None,deadline=None):
+        assert deadline>clock['now']
+        calls.append(requested_keys)
+        candidates=candidates.copy()
+        candidates['ml_status']='no_classifications';candidates['ml_probabilities']='[]'
+        return candidates,pd.DataFrame(),pd.DataFrame()
+    monkeypatch.setattr(s,'evaluate',costly)
+    monkeypatch.setattr(s,'fetch_ml',classify)
+    runtime=s.Runtime(config,tmp_path)
+    s.screen_shortlist_ml(named_target(),lightcurve(),pd.DataFrame(),runtime,ASOF)
+    assert len(calls)==1
+
+
+def test_atlas_expired_budget_is_deferred_without_post_or_uncertain_cache(config,tmp_path,monkeypatch):
+    class Atlas:
+        def __init__(self,**kwargs):pass
+        def submit(self,*args):pytest.fail('Expired ATLAS allowance sent a POST')
+    monkeypatch.setenv('ATLAS_TOKEN','dummy_for_test')
+    monkeypatch.setattr(s,'AtlasClient',Atlas)
+    runtime=s.Runtime(config,tmp_path)
+    runtime.started-=config['runtime']['max_runtime_seconds']+1
+    _,status=s.atlas_histories(named_target(),named_target(),runtime,ASOF,submit=True,collect=False)
+    assert status.state.tolist()==['deferred_time_budget']
+    assert 'No POST sent' in status.detail.iloc[0]
+    assert not (tmp_path/'atlas_jobs.json').exists()
+    assert runtime.events[-1]['accepted']==0 and runtime.events[-1]['deferred_before_post']==1
+
+
+def test_atlas_can_use_its_reserved_time_after_enrichment_stops(config,tmp_path,monkeypatch):
+    called=[]
+    class Atlas:
+        def __init__(self,state_path,**kwargs):self.path=state_path
+        def submit(self,key,ra,dec,first,last):
+            called.append(key)
+            job=dict(task_url='https://fallingstar-data.com/forcedphot/queue/123/',
+                     request=dict(ra=ra,dec=dec,mjd_min=first,mjd_max=last))
+            s.json_file(self.path,{'accepted':job})
+            return job
+    monkeypatch.setenv('ATLAS_TOKEN','dummy_for_test')
+    monkeypatch.setattr(s,'AtlasClient',Atlas)
+    runtime=s.Runtime(config,tmp_path)
+    runtime.started-=config['runtime']['max_runtime_seconds']-150
+    assert s.time.monotonic()>runtime.enrichment_deadline()
+    _,status=s.atlas_histories(named_target(),named_target(),runtime,ASOF,submit=True,collect=False)
+    assert called==['TNS:example'] and status.state.tolist()==['queued']
+    assert status.task_url.iloc[0].endswith('/queue/123/')
+
+
+def test_ml_only_changes_reuse_photometric_fits_and_match_full_evaluation(config,tmp_path,monkeypatch):
+    calls=[];original=s.joint_trend
+    def counted(*args,**kwargs):
+        calls.append(1)
+        return original(*args,**kwargs)
+    def classify(candidates,review,runtime,**kwargs):
+        candidates=candidates.copy()
+        candidates['ml_status']='available'
+        candidates['ml_probabilities']=json.dumps([dict(classifier_name='LC_classifier_ATAT_forced_phot(beta)',
+            classifier_version='1.0.0',class_name='CV/Nova',probability=.99)])
+        return candidates,pd.DataFrame(),pd.DataFrame()
+    monkeypatch.setattr(s,'joint_trend',counted)
+    monkeypatch.setattr(s,'fetch_ml',classify)
+    phot=lightcurve()
+    candidates,review,_,_,_,_,_=s.screen_shortlist_ml(named_target(),phot,pd.DataFrame(),s.Runtime(config,tmp_path),ASOF)
+    assert len(calls)==1 and review.ml_veto.iloc[0]
+    expected=s.evaluate(candidates,phot,config,ASOF)[0]
+    pd.testing.assert_frame_equal(review,expected)
+
+
+def test_feature_cache_invalidates_for_new_data_or_cutoff_configuration(config):
+    cache={};target=named_target();phot=lightcurve()
+    first=s.evaluate(target,phot,config,ASOF,_feature_cache=cache)[0]
+    assert first.trend.iloc[0]=='rising'
+    config['cuts']['recent_rise_window_days']=1.
+    second=s.evaluate(target,phot,config,ASOF,_feature_cache=cache)[0]
+    assert second.trend.iloc[0]=='insufficient'
+    config['cuts']['recent_rise_window_days']=6.
+    faded=lightcurve(rate=-.06)
+    third=s.evaluate(target,faded,config,ASOF,_feature_cache=cache)[0]
+    assert third.trend.iloc[0]=='fading' and not third.selected.iloc[0]

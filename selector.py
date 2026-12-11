@@ -41,7 +41,7 @@ from astropy.time import Time
 from astropy.utils import iers
 from dotenv import load_dotenv
 iers.conf.auto_download = False
-VERSION = "0.4.3"
+VERSION = "0.4.5"
 LOG = logging.getLogger("trig_tde_sara")
 ENDPOINTS = {"LSST": "https://api.lasair.lsst.ac.uk/api", "ZTF": "https://lasair-ztf.lsst.ac.uk/api"}
 DEFAULTS = {
@@ -93,7 +93,7 @@ DEFAULTS = {
                   "valid_days": 2., "search_radius": 1.},
     "runtime": {"output_root": "outputs", "cache_dir": "cache", "hourly_budget": 85,
                 "request_budget": 80, "history_cache_hours": 168., "timeout_seconds": 30, "max_runtime_seconds": 1050,
-                "reserve_output_seconds": 120.},
+                "reserve_output_seconds": 120., "reserve_atlas_seconds": 180.},
     "alerce": {"enabled": True, "lookback_days": 120., "cache_hours": 24.,
                "workers": 12, "min_interval_seconds": .5, "max_requests": 1200, "max_lag_days": 1., "max_seconds": 480.},
 }
@@ -139,7 +139,7 @@ def read_config(path=None):
                 "ranking": ["colour_scale_mag", "rise_scale_mag_per_day", "long_rise_min_days"],
                 "discovery": ["lookback_days", "pool_days", "crossmatch_radius_arcsec"],
                 "atlas": ["lookback_days", "refresh_days"], "observing": ["valid_days", "search_radius"],
-                "runtime": ["timeout_seconds", "max_runtime_seconds", "history_cache_hours", "reserve_output_seconds"],
+                "runtime": ["timeout_seconds", "max_runtime_seconds", "history_cache_hours", "reserve_output_seconds", "reserve_atlas_seconds"],
                 "tns": ["cache_hours", "min_request_interval_seconds", "max_seconds"], "ml": ["cache_hours", "max_seconds"],
                 "alerce": ["lookback_days", "cache_hours", "min_interval_seconds", "max_lag_days", "max_seconds"]}
     for section, names in positive.items():
@@ -739,6 +739,66 @@ def normalise_ml_records(payload, inherited=None):
     return []
 
 
+def load_cached_ml(candidates, runtime):
+    """Apply available cache evidence before any ranking or stage deadline.
+
+    A lookup not attempted during this run must not hide an already available
+    stellar classification. This performs file reads only, never HTTP calls.
+    Carried predictions remain intact; unavailable classifications stay allowed.
+    """
+    result = candidates.copy()
+    if not runtime.config["ml"]["enabled"] or result.empty:
+        return result
+    if "ml_status" not in result:
+        result["ml_status"] = "not_requested"
+    if "ml_probabilities" not in result:
+        result["ml_probabilities"] = "[]"
+    directory = runtime.cache / "ml"
+    files = {path.name: path for path in directory.glob("*.json")} if directory.is_dir() else {}
+    loaded = 0
+    for index, target in result.iterrows():
+        existing = target.get("ml_probabilities", "[]")
+        try:
+            existing = json.loads(existing) if isinstance(existing, str) else existing
+        except (ValueError, TypeError):
+            existing = []
+        if isinstance(existing, list) and existing:
+            if str(target.get("ml_status", "")) in {"", "nan", "not_requested", "deferred", "deferred_time_budget"}:
+                result.loc[index, "ml_status"] = "available"
+            continue
+        records, statuses = [], []
+        native = str(target.get("native_keys") or target.object_key).split(";")
+        for key in native:
+            survey, _, oid = key.partition(":")
+            if survey not in {"LSST", "ZTF"} or not re.fullmatch(r"[A-Za-z0-9_]+", oid):
+                continue
+            path = files.get(hashlib.sha256(key.encode()).hexdigest() + ".json")
+            if path is None:
+                continue
+            try:
+                if time.time() - path.stat().st_mtime >= runtime.config["ml"]["cache_hours"] * 3600:
+                    continue
+                saved = json.loads(path.read_text())
+                state = saved.get("status", "")
+                if state not in {"available", "no_classifications", "no_supported_probabilities"}:
+                    continue
+                raw = normalise_ml_records(saved.get("probabilities", []))
+                records.extend({**record, "provider": "ALeRCE", "survey": survey, "native_key": key,
+                                "object_key": str(target.object_key), "fetched_utc": saved.get("fetched_utc", "")}
+                               for record in raw)
+                statuses.append(state)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        if statuses:
+            result.loc[index, "ml_probabilities"] = json.dumps(records, sort_keys=True)
+            result.loc[index, "ml_status"] = "available" if records else ";".join(sorted(set(statuses)))
+            loaded += 1
+    if loaded:
+        runtime.events.append({"stage": "ML cache", "targets_loaded": loaded, "new_http_calls": 0})
+        LOG.info("ML cache: loaded classifications/status for %s targets before ranking; no HTTP requests", loaded)
+    return result
+
+
 def fetch_ml(candidates, review, runtime, requested_keys=None, deadline=None):
     """Paced, concurrent public probability lookups with explicit missing states."""
     result = candidates.copy()
@@ -843,15 +903,18 @@ def screen_shortlist_ml(candidates, photometry, histories, runtime, as_of):
     is kept; a lookup never attempted is labelled pending, not unavailable.
     """
     config = runtime.config
+    candidates = load_cached_ml(candidates, runtime)
     attempted, probability_rows, status_rows = set(), [], []
     for row in candidates.to_dict("records"):
         if str(row.get("ml_status", "")) not in {"", "nan", "not_requested", "deferred", "deferred_time_budget"}:
             attempted.add(row["object_key"])
     calls = 0
-    deadline = min(time.monotonic() + config["ml"]["max_seconds"],
-                   runtime.started + config["runtime"]["max_runtime_seconds"] - config["runtime"]["reserve_output_seconds"])
+    feature_cache = {}
+    review, top, bins, colours = evaluate(candidates, photometry, config, as_of, histories, _feature_cache=feature_cache)
+    # Photometric fitting must not consume the entire ML request allowance
+    # before even one classifier lookup can begin.
+    deadline = min(time.monotonic() + config["ml"]["max_seconds"], runtime.enrichment_deadline())
     while True:
-        review, top, bins, colours = evaluate(candidates, photometry, config, as_of, histories)
         if not config["ml"]["enabled"]:
             break
         ordered = ranked_provisional(review)
@@ -879,6 +942,7 @@ def screen_shortlist_ml(candidates, photometry, histories, runtime, as_of):
         calls += len(pending)
         probability_rows.append(probabilities)
         status_rows.append(statuses)
+        review, top, bins, colours = evaluate(candidates, photometry, config, as_of, histories, _feature_cache=feature_cache)
     return (candidates, review, top, bins, colours,
             pd.concat(probability_rows, ignore_index=True) if probability_rows else None,
             pd.concat(status_rows, ignore_index=True) if status_rows else None)
@@ -978,9 +1042,19 @@ def observing_top(review, config):
     return result
 
 
-def evaluate(candidates, photometry, config, as_of, history_status=None):
-    """Inclusive scientific shortlist, followed by a separate brightness gate."""
-    bins = nightly_bins(photometry, config, as_of)
+def evaluate(candidates, photometry, config, as_of, history_status=None, _feature_cache=None):
+    """Inclusive scientific shortlist, followed by a separate brightness gate.
+
+    The internal cache is scoped to one ML screening call, whose photometry
+    is immutable. It avoids refitting all light curves after ML-only changes.
+    New data, configuration or cutoff always invalidate these cached features.
+    """
+    cache = _feature_cache if _feature_cache is not None else {}
+    signature = (id(photometry), float(as_of), json.dumps(config, sort_keys=True, default=str))
+    if cache.get("signature") != signature:
+        cache.clear()
+        cache.update(signature=signature, photometry=photometry, bins=nightly_bins(photometry, config, as_of), features={})
+    bins = cache["bins"]
     c, r = config["cuts"], config["ranking"]
     rows, colour_rows = [], []
     histories = {}
@@ -995,9 +1069,12 @@ def evaluate(candidates, photometry, config, as_of, history_status=None):
         key = target["object_key"]
         local = bin_groups.get(str(key), empty_bins)
         raw = raw_groups.get(str(key), empty_raw)
-        trend = joint_trend(local, config, as_of)
-        duration = long_rise_evidence(local, config, as_of)
-        colours = measure_colours(local, config, as_of)
+        if key not in cache["features"]:
+            cache["features"][key] = dict(trend=joint_trend(local, config, as_of),
+                duration=long_rise_evidence(local, config, as_of), colours=measure_colours(local, config, as_of),
+                brightness=latest_brightness(raw, target, config, as_of))
+        feature = cache["features"][key]
+        trend, duration, colours = dict(feature["trend"]), feature["duration"], feature["colours"]
         colour_rows.extend({"object_key": key, **colour} for colour in colours)
         context = context_reasons(target, config)
         reasons = list(context)
@@ -1061,7 +1138,7 @@ def evaluate(candidates, photometry, config, as_of, history_status=None):
         # bypass the colour penalty just by occupying a separate tier.
         ranking_tier = (2 if unassessed else 0 if colour["measured_blue"] and
                         trend["trend"] in {"rising", "possible_rise", "mixed"} else 1)
-        brightness = latest_brightness(raw, target, config, as_of)
+        brightness = feature["brightness"]
         if brightness["brightness_state"] == "older_detection_needs_refresh":
             flags.append("brightness_older_than_recent_window_needs_refresh")
         atlas_points = raw[raw.survey.eq("ATLAS") & raw.mjd.le(as_of)] if len(raw) else raw
@@ -1935,6 +2012,17 @@ class Runtime:
         if time.monotonic() - self.started > self.config["runtime"]["max_runtime_seconds"]:
             raise BudgetExceeded("Run time budget exhausted; saved cache can be reused")
 
+    def enrichment_deadline(self):
+        reserve = self.config["runtime"]["reserve_output_seconds"]
+        if self.config["atlas"]["enabled"]:
+            reserve += self.config["runtime"]["reserve_atlas_seconds"]
+        return self.started + self.config["runtime"]["max_runtime_seconds"] - reserve
+
+    def history_deadline(self):
+        reserve = (self.config["ml"]["max_seconds"] if self.config["ml"]["enabled"] else 0.)
+        reserve += self.config["tns"]["max_seconds"] if self.config["tns"]["photometry"] else 0.
+        return self.enrichment_deadline() - reserve
+
     def issue(self, stage, detail):
         text = str(detail)
         for name, value in os.environ.items():
@@ -1955,6 +2043,9 @@ class BoundedLasair(LasairClient):
 
     def request(self, method, parameters, refresh=False):
         self.runtime.check_time()
+        deadline = self.runtime.history_deadline() if method in {"object", "objects"} else self.runtime.enrichment_deadline()
+        if time.monotonic() >= deadline:
+            raise BudgetExceeded("Lasair stage deferred to preserve ML, ATLAS and output time")
         return super().request(method, parameters, refresh=refresh)
 
     def cached_object(self, object_id, last_mjd=np.nan):
@@ -2005,7 +2096,8 @@ def alerce_histories(native, canonical, aliases, runtime, as_of):
     options = runtime.config["alerce"]
     if not options["enabled"]:
         return empty_photometry(), pd.DataFrame(), set()
-    eligible = {r["object_key"] for r in canonical.to_dict("records") if not context_reasons(r, runtime.config)}
+    eligible = {r["object_key"] for r in canonical.to_dict("records")
+                if not context_reasons(r, runtime.config) and not ml_assessment(r, runtime.config)["ml_veto"]}
     targets = [r for r in native.to_dict("records") if r["survey"] in ENDPOINTS and aliases[r["object_key"]] in eligible]
     folder = runtime.cache / "alerce_histories"
     folder.mkdir(parents=True, exist_ok=True)
@@ -2088,9 +2180,7 @@ def alerce_histories(native, canonical, aliases, runtime, as_of):
     iterator = iter(targets)
     pending = {}
     exhausted = False
-    deadline = min(time.monotonic() + options["max_seconds"],
-                   runtime.started + runtime.config["runtime"]["max_runtime_seconds"] -
-                   max(240., runtime.config["ml"]["max_seconds"] + runtime.config["tns"]["max_seconds"] + runtime.config["runtime"]["reserve_output_seconds"]))
+    deadline = min(time.monotonic() + options["max_seconds"], runtime.history_deadline())
     with ThreadPoolExecutor(max_workers=options["workers"]) as executor:
         while pending or not exhausted:
             while not exhausted and len(pending) < options["workers"]:
@@ -2442,7 +2532,9 @@ def live_data(config, root, runtime, as_of):
     canonical, aliases = canonicalize(native_candidates, discovery["crossmatch_radius_arcsec"])
     canonical = add_context(canonical, config, root)
     canonical["ml_status"], canonical["ml_probabilities"] = "not_requested", "[]"
+    canonical = load_cached_ml(canonical, runtime)
     chosen_keys = {aliases[str(k)] for k in search_seeds.object_key if str(k) in aliases}
+    chosen_keys -= {row["object_key"] for row in canonical.to_dict("records") if ml_assessment(row, config)["ml_veto"]}
     histories, status, reports, blocked = [], [], [], set()
     public_data, public_status, public_complete = alerce_histories(native_candidates, canonical, aliases, runtime, as_of)
     if len(public_data):
@@ -2505,8 +2597,7 @@ def live_data(config, root, runtime, as_of):
             preliminary, _, _, _ = evaluate(canonical, native_data, config, as_of, pd.DataFrame(status))
         tns_priority = set(ranked_provisional(preliminary).head(config["tns"]["max_new_objects"]).object_key)
         tns_blocked = False
-        tns_deadline = min(time.monotonic() + config["tns"]["max_seconds"],
-                           runtime.started + config["runtime"]["max_runtime_seconds"] - config["runtime"]["reserve_output_seconds"])
+        tns_deadline = min(time.monotonic() + config["tns"]["max_seconds"], runtime.enrichment_deadline())
         tns_cache = runtime.cache / "tns_objects"
         for idx, row in canonical.iterrows():
             name = row.get("tns_name", "")
@@ -2575,6 +2666,8 @@ def atlas_histories(candidates, top, runtime, as_of, submit=False, collect=True)
     state = json.loads(path.read_text()) if path.exists() else {}
     client = AtlasClient(state_path=path, timeout=runtime.config["runtime"]["timeout_seconds"]) if os.getenv("ATLAS_TOKEN") else None
     rows, histories = [], []
+    submit_deadline = runtime.started + runtime.config["runtime"]["max_runtime_seconds"] - runtime.config["runtime"]["reserve_output_seconds"]
+    deferred = 0
     def same_position(job, target):
         p = job.get("request", {})
         try:
@@ -2592,17 +2685,28 @@ def atlas_histories(candidates, top, runtime, as_of, submit=False, collect=True)
             rows.append(dict(object_key=target["object_key"], state="submission_outcome_uncertain", detail="Inspect existing ATLAS queue before retrying"))
             continue
         if recent or pending:
-            rows.append(dict(object_key=target["object_key"], state="reusing_existing_request", detail="No duplicate forced-photometry submission"))
+            saved = max(pending or recent, key=lambda j: number(j.get("request", {}).get("mjd_max"), -np.inf))
+            rows.append(dict(object_key=target["object_key"], state="reusing_existing_request",
+                             detail="Reused pending/recent request; no new POST", task_url=saved.get("task_url", ""),
+                             request_mjd_max=saved.get("request", {}).get("mjd_max", "")))
             continue
         if client is None:
             rows.append(dict(object_key=target["object_key"], state="not_configured", detail="ATLAS_TOKEN is absent"))
             continue
         try:
+            if time.monotonic() >= submit_deadline:
+                raise BudgetExceeded("No ATLAS submission attempted: time reserved for output")
             runtime.check_time()
-            client.submit(target["object_key"], float(target["ra"]), float(target["dec"]),
-                          float(math.floor(as_of - a["lookback_days"])), float(as_of))
-            rows.append(dict(object_key=target["object_key"], state="queued", detail="Will collect when ready; no waiting loop"))
+            client.timeout = max(.1, min(runtime.config["runtime"]["timeout_seconds"], submit_deadline-time.monotonic()))
+            job = client.submit(target["object_key"], float(target["ra"]), float(target["dec"]),
+                                float(math.floor(as_of - a["lookback_days"])), float(as_of)) or {}
+            rows.append(dict(object_key=target["object_key"], state="queued", detail="ATLAS accepted request; collect when ready",
+                             task_url=job.get("task_url", ""), request_mjd_max=float(as_of)))
             state = json.loads(path.read_text())
+        except BudgetExceeded:
+            deferred += 1
+            rows.append(dict(object_key=target["object_key"], state="deferred_time_budget",
+                             detail="No POST sent: selector time budget reserved for output"))
         except AtlasSubmissionRejected as exc:
             rows.append(dict(object_key=target["object_key"], state="rate_limited", detail=str(exc)))
             break
@@ -2618,7 +2722,10 @@ def atlas_histories(candidates, top, runtime, as_of, submit=False, collect=True)
         result = job.get("result_path")
         try:
             if not result and job.get("task_url") and client and checks < a["max_pending_checks"]:
+                if time.monotonic() >= submit_deadline:
+                    raise BudgetExceeded("ATLAS collection deferred to preserve output time")
                 runtime.check_time()
+                client.timeout = max(.1, min(runtime.config["runtime"]["timeout_seconds"], submit_deadline-time.monotonic()))
                 checks += 1
                 job["last_checked_at"] = time.time()
                 result = client.download_if_ready(job["task_url"], runtime.cache / "atlas_raw" / (request_id + ".txt"))
@@ -2630,11 +2737,20 @@ def atlas_histories(candidates, top, runtime, as_of, submit=False, collect=True)
                 data = parse_atlas_text(Path(result).read_text(), match["object_key"], str(result))
                 histories.append(data)
                 rows.append(dict(object_key=match["object_key"], state="collected", detail=f"{len(data)} ATLAS measurements"))
+        except BudgetExceeded as exc:
+            rows.append(dict(object_key=match["object_key"], state="collection_deferred_time_budget", detail=str(exc), task_url=job.get("task_url", "")))
         except (AccessError, ValueError, OSError) as exc:
             rows.append(dict(object_key=match["object_key"], state="collection_failed", detail=str(exc)))
     if state:
         json_file(path, state)
-    columns = ["object_key", "state", "detail"]
+    if deferred:
+        runtime.issue("ATLAS submissions", f"{deferred} requests deferred before POST because the time allowance was exhausted")
+    if submit:
+        counts = dict(pd.Series([row["state"] for row in rows], dtype=str).value_counts())
+        LOG.info("ATLAS submission outcomes: %s; task URLs are in atlas_status.csv", counts)
+        runtime.events.append({"stage": "ATLAS submissions", "accepted": int(counts.get("queued", 0)),
+                               "reused": int(counts.get("reusing_existing_request", 0)), "deferred_before_post": deferred})
+    columns = ["object_key", "state", "detail", "task_url", "request_mjd_max"]
     return pd.concat(histories, ignore_index=True) if histories else empty_photometry(), pd.DataFrame(rows, columns=columns)
 
 
@@ -2910,12 +3026,17 @@ def main(argv=None):
     parser.add_argument("--cache-dir")
     parser.add_argument("--as-of", help="UTC cutoff in ISO format; default is now")
     parser.add_argument("--no-atlas", action="store_true")
+    parser.add_argument("--review", action="store_true", help="Generate an offline interactive light-curve page and PDF after export")
+    parser.add_argument("--open-review", action="store_true", help="Generate the review and open it in this computer's browser")
     parser.add_argument("--publish", action="store_true", help="Write Collector *_meta.yaml only when configuration and coverage checks pass")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent
     started = datetime.now(timezone.utc)
     folder = None
     try:
+        if args.review or args.open_review:
+            from review_candidates import check_dependencies, create_review
+            check_dependencies()
         config = read_config(args.config)
         replay = None
         refreshed = None
@@ -2965,15 +3086,29 @@ def main(argv=None):
                 candidates, photometry, histories, reports = live_data(config, root, runtime, as_of)
             pre_atlas_photometry = photometry
             atlas = pd.DataFrame(columns=["object_key", "state", "detail"])
+            if replay:
+                saved_atlas_path = Path(args.replay_run) / "atlas_status.csv"
+                if saved_atlas_path.is_file() and saved_atlas_path.stat().st_size:
+                    try:
+                        atlas = pd.read_csv(saved_atlas_path, dtype=str, keep_default_na=False)
+                    except pd.errors.EmptyDataError:
+                        pass
             if args.mode == "live" and config["atlas"]["enabled"]:
                 extra, atlas = atlas_histories(candidates, pd.DataFrame(), runtime, as_of, submit=False)
                 if len(extra):
                     photometry = clean_photometry(pd.concat([photometry, extra], ignore_index=True))
-            review, top, bins, colours = evaluate(candidates, photometry, config, as_of, histories)
             ml_probabilities = ml_status = None
             if args.mode == "live" and config["ml"]["enabled"]:
                 candidates, review, top, bins, colours, ml_probabilities, ml_status = screen_shortlist_ml(
                     candidates, photometry, histories, runtime, as_of)
+            else:
+                review, top, bins, colours = evaluate(candidates, photometry, config, as_of, histories)
+            # Queue the updated shortlist before the optional baseline refit.
+            # Recomputing diagnostics must not consume the ATLAS allowance.
+            if args.mode == "live" and config["atlas"]["enabled"] and (not refreshed or args.recover_run):
+                atlas_pool = ranked_provisional(review)
+                _, submitted = atlas_histories(candidates, atlas_pool, runtime, as_of, submit=True, collect=False)
+                atlas = pd.concat([atlas, submitted], ignore_index=True)
             if photometry is pre_atlas_photometry:
                 baseline, pre_atlas = review, top.copy()
             else:
@@ -2984,10 +3119,6 @@ def main(argv=None):
                 source_run = args.recover_run or args.refresh_run
                 if (Path(source_run) / "pre_atlas_ranked_candidates.csv").exists():
                     pre_atlas = pd.read_csv(Path(source_run) / "pre_atlas_ranked_candidates.csv", dtype=str, keep_default_na=False)
-            if args.mode == "live" and config["atlas"]["enabled"] and (not refreshed or args.recover_run):
-                atlas_pool = ranked_provisional(review)
-                _, submitted = atlas_histories(candidates, atlas_pool, runtime, as_of, submit=True, collect=False)
-                atlas = pd.concat([atlas, submitted], ignore_index=True)
             review["pre_atlas_rank"] = review.object_key.map(baseline_ranks)
             review["post_atlas_rank"] = review["rank"]
             state_map = atlas.groupby("object_key").state.agg(lambda values: "; ".join(dict.fromkeys(values))) if len(atlas) else pd.Series(dtype=str)
@@ -3011,6 +3142,19 @@ def main(argv=None):
             LOG.info("Refreshed ATLAS and reranked saved candidates; no new discovery, TNS requests or ATLAS submissions. ML lookups may check replacements.")
         if runtime.issues:
             LOG.warning("Input coverage incomplete: %s issues; see validation.json", len(runtime.issues))
+        if args.review or args.open_review:
+            try:
+                review_dir, review_summary = create_review(folder)
+                LOG.info("Light-curve review: %s candidates; %s with saved ATLAS bins; %s",
+                         review_summary["candidate_count"], review_summary["candidates_with_atlas_bins"], review_dir / "index.html")
+                if args.open_review:
+                    import webbrowser
+                    webbrowser.open((review_dir / "index.html").as_uri())
+            except Exception as exc:
+                # Selection was already saved. Optional rendering cannot erase
+                # the target export or falsely label the science run empty.
+                LOG.error("Targets saved, but light-curve review failed (%s). Run review_candidates.py separately.", type(exc).__name__)
+                return 4
         if args.publish and not result["collector_marker_written"]:
             LOG.error("Collector publication requested but checks are incomplete; draft files were saved")
             return 2

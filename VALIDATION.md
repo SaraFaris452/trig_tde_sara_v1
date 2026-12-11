@@ -1,8 +1,80 @@
-# Validation — v0.4.3
+# Validation — v0.4.5
 
-Checked against the supplied 10 December 2026 data. **151 automated tests passed**; Python compilation,
+Checked against the supplied data and 11 December diagnostics. **168 automated tests passed**; Python compilation,
 pyflakes, Bash syntax and Git whitespace checks passed. There is one harmless
-pandas FutureWarning in a mocked empty-TNS fixture. No new dependencies.
+pandas FutureWarning in a mocked empty-TNS fixture. Core dependencies are unchanged;
+optional plotting packages are listed separately below.
+
+## 11 December: confirmed workflow failures and regressions
+
+The supplied audit for 20261211T071744_430746-0700 reports ML enabled but
+`ml_status: not_requested` for 2026alww, 2026aaac and 2018lvk. Their veto flags
+are false because no model records were applied in that run. The CV/nova
+probabilities in previously saved full classifier responses are approximately:
+
+| Object | ATAT | BHRF | Agreed decision when available |
+| --- | --- | --- | --- |
+| 2026aaac | 1.000 | 0.709 | Reject |
+| 2018lvk | 0.852 | 0.363 | Reject |
+| 2018hnx | 0.989 | 0.635 | Reject |
+
+The new loader applies fresh available cache entries before ranking or a
+deadline decision. ML request time now starts after the initial photometric
+evaluation, and ML-only reranking reuses those fitted features. A regression
+compares cached-feature reranking with a complete fresh evaluation and obtains
+identical results; new photometry/configuration/cutoff invalidates the cache.
+
+An explicit expired-clock simulation seeded 43 fresh native cache entries
+from actual previously saved model responses. It rejects all three objects,
+retains 2026alww, and produces 30 targets with zero HTTP calls. This is a
+controlled cache-availability reproduction, not proof of a completed new Utah
+run or the current contents of Utah's cache. Expired cache entries are not
+silently labelled current. Genuinely unavailable classifications remain allowed.
+
+Today's 2026alww rank is explained by the supplied audit: r-i=-0.578268+/-0.183665,
+rising state, rate 0.088049+/-0.032882 mag/day, colour score 0.989247,
+rise score 1 and bonus 0. Thus 0.65*0.989247+0.35*1=0.993011. Merit 1 is
+relative priority, not a TDE probability. The 2026aaac mixed/blue score was
+0.897143; its known stellar veto must override that ranking when applied.
+
+The supplied atlas_status.csv contains 19 collected result sets, one reused
+request and nine `submission_failed_or_uncertain` rows whose details say the
+run budget was exhausted. In that code the exception occurred before POST.
+New tests reproduce that condition without sending or poisoning a request;
+the status is now `deferred_time_budget`. Separate tests verify submissions can
+use the reserved ATLAS interval and that TNS requests cannot consume it.
+ATLAS is queued before optional baseline refitting and logs accepted/reused/
+deferred counts with task URLs. No real ATLAS jobs were submitted in validation.
+
+## v0.4.4 local-run and light-curve review checks
+
+The core environment requirements remain the same. Optional local plotting
+packages are listed separately in requirements-review.txt (Matplotlib/Plotly).
+
+- Replayed all 7,451 saved candidate records with HTTP requests blocked and
+  generated the new review. It exported 30 targets, with 810 retained and
+  380 brightness-eligible, preserving all 13 original source warnings.
+- Compared the v0.4.3 and v0.4.4 outputs directly: identical 30 candidates,
+  order, merits, combined scores, colours, rise rates and selection counts.
+- Generated a 30-page PDF and self-contained HTML for the actual saved top 30.
+  Two final candidates have saved usable ATLAS bins: 2026alww and 2026alrr.
+  Pending/collected ATLAS status records are carried into offline replays.
+- New regressions cover signed negative ATLAS flux, no future observations,
+  excluded quality/uncalibrated points, full saved history, original source
+  files unchanged, no HTTP requests, old preview versus observing-list counts,
+  safe HTML labels, UTC-aware latest-run choice, empty output, and rendering
+  failure preserving the completed target export.
+- The Python/Plotly serialization, navigation/search/keyboard controller and
+  time-window configuration were checked, with the controller executed in a
+  mock DOM. PDF pages were rendered with Poppler and visually inspected,
+  including an ATLAS example and the last page. Python compilation, pyflakes,
+  Bash syntax and Git whitespace checks passed.
+
+This verification ran on Linux. A browser render test could not run here:
+the installed Chromium launcher has no browser binary and the browser download
+returned HTTP 403. No real Mac session or authenticated Utah SSH download was
+performed. The optional local review performs no astronomy API calls; a fresh
+live run uses the existing selector API paths and your private credentials.
 
 ## New supplied outputs and complete saved-data replay
 

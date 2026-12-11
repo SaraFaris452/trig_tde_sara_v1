@@ -1,14 +1,14 @@
-# Update and check on Utah — v0.4.3
+# Update and recover on Utah — v0.4.5
 
-1. Extract the v0.4.3 update ZIP on your Mac and upload its extracted contents
+1. Extract the v0.4.5 update ZIP on your Mac and upload its extracted contents
    to the root of the existing GitHub repository. Commit the upload. In
    particular replace selector.py, config.yaml and run_utah.sh together.
 2. In the existing Utah project directory run this block once:
 
 ```bash
 git pull --ff-only &&
-.venv/bin/python -c 'import selector; assert selector.VERSION == "0.4.3", "Wrong version: stop"; print(selector.VERSION)' &&
-TDE_RECOVER_RUN=20261210T121807_880285-0700 sbatch slurm_live.sbatch
+.venv/bin/python -c 'import selector; assert selector.VERSION == "0.4.5", "Wrong version: stop"; print(selector.VERSION)' &&
+TDE_RECOVER_RUN=20261211T071744_430746-0700 sbatch slurm_live.sbatch
 ```
 
 Do not continue after a Git error; preserve local changes. No reset, new clone,
@@ -40,6 +40,18 @@ ranked_candidates.csv, candidate_audit.csv, atlas_status.csv and validation.json
 `Final exported targets: 30; ML rejections: 5` means 30 retained for export
 and 5 removed by ML. The number after ML rejections is not the target count.
 Exit 3 means partial coverage with saved output, not necessarily zero targets.
+
+For this recovery, cached classifier results are applied before ranking and
+new classifier lookups can check replacements. Known stellar vetoes override
+blue colours; the eligible top ten are then considered for ATLAS. Existing
+ATLAS jobs/results are reused. This is a saved-data recovery at today's original
+cutoff, not a new discovery/TNS search.
+
+The new log includes `ML cache: loaded ... before ranking` when cache entries
+are available and `ATLAS submission outcomes: ...`. In atlas_status.csv,
+`queued` includes the accepted task_url; `reusing_existing_request` identifies
+the prior task. `deferred_time_budget` explicitly means no POST was sent.
+Inherited source-coverage warnings can remain after successful recovery.
 
 To verify how many targets were written, replace NEW_OUTPUT_FOLDER:
 

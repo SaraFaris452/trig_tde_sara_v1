@@ -1,9 +1,32 @@
-# Sara's TDE selector — version 0.4.3
+# Sara's TDE selector — version 0.4.5
 
 Find TNS-reported nuclear transients active within the last 30 days using
 LSST/ZTF discovery and available calibrated TNS/LSST/ZTF/ATLAS photometry.
 Initial discovery m≤23; final latest usable detection m≤21. Keep the top 30
 eligible targets and preserve the remaining provisional pool.
+
+Available cached ML predictions are loaded before ranking, even if the network
+stage has no time left. New ML requests receive their allowance after the first
+photometric fit; ML-only updates reuse those photometric features. A configured
+three minutes is reserved for ATLAS, separately from output time. Star vetoes
+are applied before colour/rise ranking; ML AGN/SN/missing cases remain allowed.
+
+## Mac runs and light-curve review
+
+See [MAC_SETUP.md](MAC_SETUP.md) for one-time local setup. Use the same GitHub
+repository with optional plotting packages from requirements-review.txt:
+
+```bash
+bash review_utah.sh                    # Download Utah's latest list and view it locally
+bash run_local.sh --open-review         # A fresh live run on the Mac
+bash run_local.sh --replay-latest ~/TDE_selector_runs/utah --open-review
+```
+
+The last command tests your local parameters on saved observations. Reviews
+contain an interactive HTML page and a PDF/CSV for every final observing target,
+including available ATLAS data. The viewer preserves signed flux and labels
+pending ATLAS jobs. Saved-data review/replay makes no new astronomy API calls.
+Local runs use the selection and ranking rules below.
 
 ## Scientific rules
 
@@ -94,7 +117,7 @@ objects; it is not the retained or exported target count. The supplied
 After uploading these files to GitHub and pulling them on Utah, use:
 
 ```bash
-TDE_RECOVER_RUN=20261210T121807_880285-0700 sbatch slurm_live.sbatch
+TDE_RECOVER_RUN=20261211T071744_430746-0700 sbatch slurm_live.sbatch
 ```
 
 This reuses that run's actual saved light curves and original cutoff, checks ML
