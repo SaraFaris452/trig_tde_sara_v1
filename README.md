@@ -1,4 +1,4 @@
-# Sara's TDE selector — version 0.4.2
+# Sara's TDE selector — version 0.4.3
 
 Find TNS-reported nuclear transients active within the last 30 days using
 LSST/ZTF discovery and available calibrated TNS/LSST/ZTF/ATLAS photometry.
@@ -12,15 +12,33 @@ eligible targets and preserve the remaining provisional pool.
 - Keep rising, possible-rise, mixed, flat and uncertain cases. Missing colours
   or rates do not reject candidates. Reject convincing recent fading and very
   red primary colours. Use reliable g−r first, then r−i/i−z when needed.
-- Prefer g−r≤0.3 or fallback r−i/i−z≤0.2. Mild redness is retained lower.
+- Prefer g−r≤0.2 or fallback r−i/i−z≤0.1 in ranking. Bluer values, including
+  g−r≤0.1, receive progressively higher colour scores. Mild redness is retained lower.
+  `ranking.blue_preference` controls this priority separately from rejection.
+  The existing `cuts.blue_limits` (0.3/0.2/0.2) remain the broad comparison
+  levels for the strong-red significance check; changing ranking preferences
+  never changes the scientific pool membership.
   A current reliable g−r>0.6 or fallback colour>0.5 is rejected only with
   supporting uncertainty evidence. Keep the usual i−z colour sign.
 - Use 0.5-day flux bins and independent epochs. Fits measure rise rates;
   reduced χ² never decides whether an object rises. A 2σ lower rate bound
   above 0.4 mag/day is excluded.
-- Rank measured blue risers first, followed by possible/mixed rises and other
-  retained candidates. Combine colour and slower positive rise rate. A
-  supported >15-day brightening baseline earns a small bonus, not a hard cut.
+- Rank measured blue rising/possible/mixed candidates first. Order the rest
+  by their combined score so a red possible-riser cannot bypass the colour
+  penalty and overtake a blue flat object merely because of its trend label.
+  The score is 0.65×colour + 0.35×rise evidence + bonuses. Rise evidence is
+  1 for rising, 0.75 for possible/mixed, and 0.5 for flat/uncertain/missing.
+  A 0.3 mag/day rise receives the same rate priority as a 0.03 mag/day rise
+  with the same colour and trend evidence. Fits still report their rates.
+  A supported >15-day brightening baseline adds 0.03; TDE probability adds
+  at most 0.01. The old rise_scale_mag_per_day option is accepted only for
+  configuration compatibility and no longer affects the ranking.
+
+The six-day window is the last six days before the data cutoff. Rates use
+the actual observed span within that window, separately for each compatible
+survey/filter/reference series. The preceding 30-day feature history remains
+available for the extended-rise evidence. This is not a fit to the first six
+days after discovery. Flat or plateau cases remain in the retained pool.
 
 ## Exact ML policy — both LSST and ZTF
 
@@ -66,12 +84,17 @@ explains every decision. Photometry, bins, colours, ML models, ATLAS status and
 coverage are saved separately. A >3-day latest detection carries a refresh flag.
 Outputs are never padded to reach 30. Merit is a rank, not a TDE probability.
 
+Read `validation.json` → `targets` or `selection_summary.observing_targets`
+for the final target count. `assessment_counts.ml_rejected` counts rejected
+objects; it is not the retained or exported target count. The supplied
+20261210T121807_880285-0700 run contains **30 final targets and 5 ML rejections**.
+
 ## Recover the failed run without repeating discovery
 
 After uploading these files to GitHub and pulling them on Utah, use:
 
 ```bash
-TDE_RECOVER_RUN=20261210T104011_216486-0700 sbatch slurm_live.sbatch
+TDE_RECOVER_RUN=20261210T121807_880285-0700 sbatch slurm_live.sbatch
 ```
 
 This reuses that run's actual saved light curves and original cutoff, checks ML

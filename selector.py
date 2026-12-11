@@ -41,7 +41,7 @@ from astropy.time import Time
 from astropy.utils import iers
 from dotenv import load_dotenv
 iers.conf.auto_download = False
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 LOG = logging.getLogger("trig_tde_sara")
 ENDPOINTS = {"LSST": "https://api.lasair.lsst.ac.uk/api", "ZTF": "https://lasair-ztf.lsst.ac.uk/api"}
 DEFAULTS = {
@@ -64,7 +64,8 @@ DEFAULTS = {
              "recent_rise_window_days": 6., "min_recent_rise_span_days": .5,
              "rate_fit_order": 2, "min_quadratic_bins": 5,
              "max_current_mag_age_days": 3., "dec_min": -90., "dec_max": 90.},
-    "ranking": {"top_n": 30, "colour_weight": .5, "rise_weight": .5,
+    "ranking": {"top_n": 30, "colour_weight": .65, "rise_weight": .35,
+                "blue_preference": {"g-r": .2, "r-i": .1, "i-z": .1},
                 "colour_scale_mag": .15, "rise_scale_mag_per_day": .05,
                 "ea_bonus": 0., "ep_bonus": 0., "tde_bonus": .01,
                 "order": "blue_rising_first", "long_rise_bonus": .03, "long_rise_min_days": 15.},
@@ -164,6 +165,10 @@ def read_config(path=None):
         raise ValueError("Use supported adjacent-band colour names")
     if any(not np.isfinite(x) for x in c["blue_limits"].values()):
         raise ValueError("Colour limits must be finite")
+    if (not isinstance(r["blue_preference"], dict) or
+            set(r["blue_preference"]) != set(c["blue_limits"]) or
+            any(not np.isfinite(value) for value in r["blue_preference"].values())):
+        raise ValueError("ranking.blue_preference must define finite limits for each configured colour pair")
     if any(r[n] < 0 for n in ("colour_weight", "rise_weight", "ea_bonus", "ep_bonus", "tde_bonus", "long_rise_bonus")):
         raise ValueError("Ranking weights and bonuses must be nonnegative")
     if not math.isclose(r["colour_weight"] + r["rise_weight"], 1.):
@@ -927,6 +932,8 @@ def colour_evidence(colours, config, as_of):
     Positive blue evidence uses the measured value. Prefer a reliable g-r;
     use r-i or i-z if it is missing/too uncertain. Slightly red measurements
     stay as lower-priority candidates; a strongly red primary colour vetoes.
+    The ranking blue_preference is separate from the red-veto significance
+    test, so adjusting priority never changes scientific pool membership.
     """
     cuts = config["cuts"]
     recent = [x for x in colours if as_of - x["mjd"] <= cuts["max_current_mag_age_days"]]
@@ -942,10 +949,13 @@ def colour_evidence(colours, config, as_of):
             break
     if best is None and evidence:
         best = min(evidence, key=lambda x: (x["error"], -x["mjd"]))
-    blue = bool(best and best["error"] <= cuts["max_colour_error"] and best["colour"] <= best["limit"])
+    # Ranking preferences are independent of the inclusive red-veto rules.
+    # Tightening a blue preference must never reject an additional candidate.
+    priority_limit = config["ranking"]["blue_preference"][best["pair"]] if best else np.nan
+    blue = bool(best and best["error"] <= cuts["max_colour_error"] and best["colour"] <= priority_limit)
     reject = bool(best and best in recent and best["colour"] > cuts["red_limits"][best["pair"]]
                   and best["colour"] - cuts["colour_sigma"] * best["error"] > best["limit"])
-    margin = float(best["limit"] - best["colour"]) if best else np.nan
+    margin = float(priority_limit - best["colour"]) if best else np.nan
     state = ("red" if reject else "measured_blue" if blue and recent else
              "measured_blue_older" if blue else "uncertain" if evidence else "missing")
     return {"colour_state": state, "colour_rejected": reject, "measured_blue": bool(blue),
@@ -953,6 +963,7 @@ def colour_evidence(colours, config, as_of):
             "rank_colour_survey": best["survey"] if best else "",
             "rank_colour_value": best["colour"] if best else np.nan,
             "rank_colour_error": best["error"] if best else np.nan,
+            "rank_colour_limit": priority_limit,
             "rank_colour_age_days": as_of - best["mjd"] if best else np.nan,
             "colour_age_days": as_of - max((x["mjd"] for x in colours), default=np.nan)}
 
@@ -1036,17 +1047,20 @@ def evaluate(candidates, photometry, config, as_of, history_status=None):
         if not c["dec_min"] <= number(target.get("dec")) <= c["dec_max"]:
             reasons.append("declination outside configured programme")
         colour_score = float(1 / (1 + np.exp(np.clip(-colour["colour_margin"] / r["colour_scale_mag"], -50, 50)))) if colours else .5
-        rate = trend["rise_rate"]
-        rise_strength = .25 if trend["trend"] == "possible_rise" else .5
-        rise_score = .5 + rise_strength * np.exp(-rate / r["rise_scale_mag_per_day"]) if trend["trend"] in {"rising", "possible_rise", "mixed"} and np.isfinite(rate) and rate > 0 else .5
+        # Evidence for brightening supplies priority, rather than preferring
+        # an arbitrarily tiny positive fitted slope. A 0.3 mag/day TDE rise
+        # need not rank below a 0.03 mag/day rise at the same colour/state.
+        rise_score = {"rising": 1., "possible_rise": .75, "mixed": .75}.get(trend["trend"], .5)
         tde_bonus = min(r["tde_bonus"], .01) * ml["ml_tde_probability"] if ml["ml_tde_class_available"] else 0.
         duration_bonus = r["long_rise_bonus"] if duration["long_rise_supported"] else 0.
         # E+A/EP belong to separate selectors. Old settings cannot alter merit.
         bonus = tde_bonus + duration_bonus
         combined_score = float(np.clip(r["colour_weight"] * colour_score + r["rise_weight"] * rise_score + bonus, 0, 1))
-        ranking_tier = (5 if unassessed else 0 if colour["measured_blue"] and trend["trend"] == "rising" else
-                        1 if colour["measured_blue"] and (trend["trend"] in {"mixed", "possible_rise"} or duration["long_rise_supported"]) else
-                        2 if trend["trend"] in {"rising", "possible_rise"} else 3 if colour["measured_blue"] else 4)
+        # Blue objects with rising evidence lead. All other assessed objects
+        # share the combined-score ordering: a red possible-riser cannot
+        # bypass the colour penalty just by occupying a separate tier.
+        ranking_tier = (2 if unassessed else 0 if colour["measured_blue"] and
+                        trend["trend"] in {"rising", "possible_rise", "mixed"} else 1)
         brightness = latest_brightness(raw, target, config, as_of)
         if brightness["brightness_state"] == "older_detection_needs_refresh":
             flags.append("brightness_older_than_recent_window_needs_refresh")
@@ -2985,6 +2999,8 @@ def main(argv=None):
         LOG.info("%s run: %s provisional candidates; %s observing targets (latest magnitude <= %s); outputs: %s",
                  args.mode, result["selection_summary"]["provisional_candidates"], result["targets"], config["cuts"]["mag_limit"], folder)
         LOG.info("Assessment counts: %s", result["selection_summary"]["assessment_counts"])
+        LOG.info("Final exported targets: %s; ML rejections: %s (rejected, not retained)",
+                 result["targets"], result["selection_summary"]["assessment_counts"].get("ml_rejected", 0))
         if args.mode == "demo":
             LOG.info("All demo targets are synthetic. No network requests or ATLAS jobs were made.")
         elif args.mode == "replay":

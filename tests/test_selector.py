@@ -1080,6 +1080,69 @@ def test_weak_consistent_brightening_is_possible_rise_and_ranks_above_flat(confi
     assert review.selected.all() and top.object_key.iloc[0]=='TNS:example'
 
 
+def test_red_possible_rise_cannot_bypass_a_measured_blue_flat_source(config):
+    """The AT2026aiwq failure: rise category cannot override measured redness."""
+    red = named_target()
+    blue = named_target(); blue['object_key'] = 'TNS:blue_flat'; blue['tns_name'] = '2026blueflat'
+    red_data = pd.concat([lightcurve(band='r', ages=(5.5, 3., .2), rate=.08),
+                          lightcurve(band='i', ages=(5.5, 3., .2), rate=.08, offset=-.62469)])
+    red_data['magerr'] = .165
+    red_data['fluxerr_ujy'] = red_data.flux_ujy * np.log(10) / 2.5 * .165
+    blue_data = pd.concat([lightcurve(band='g', rate=0., key='TNS:blue_flat'),
+                           lightcurve(band='r', rate=0., key='TNS:blue_flat', offset=.1)])
+    review, top, _, _ = s.evaluate(pd.concat([red, blue]), pd.concat([red_data, blue_data]), config, ASOF)
+    states = review.set_index('object_key')
+    assert review.selected.all()
+    assert states.loc['TNS:example', 'trend'] in {'rising', 'possible_rise'}
+    assert not states.loc['TNS:example', 'measured_blue']
+    assert states.loc['TNS:blue_flat', 'trend'] == 'flat'
+    assert states.loc['TNS:blue_flat', 'measured_blue']
+    assert top.object_key.iloc[0] == 'TNS:blue_flat'
+
+
+def test_blue_rises_at_point03_and_point3_have_equal_rate_priority(config):
+    scores = []
+    for rate in (.03, .3):
+        data = pd.concat([lightcurve(band='g', ages=(5.5, 3., .2), rate=rate),
+                          lightcurve(band='r', ages=(5.5, 3., .2), rate=rate, offset=.2)])
+        review = s.evaluate(named_target(), data, config, ASOF)[0]
+        assert review.selected.iloc[0] and review.trend.iloc[0] == 'rising'
+        assert review.rise_rate.iloc[0] == pytest.approx(rate)
+        scores.append(review.combined_score.iloc[0])
+    assert scores[0] == pytest.approx(scores[1])
+
+
+def test_blue_riser_at_gr_point15_keeps_priority_over_blue_flat(config):
+    rising = named_target()
+    flat = named_target(); flat['object_key'] = 'TNS:flat_control'; flat['tns_name'] = '2026flatcontrol'
+    data = pd.concat([lightcurve(band='g', offset=.15), lightcurve(band='r'),
+                      lightcurve(band='g', rate=0., key='TNS:flat_control'),
+                      lightcurve(band='r', rate=0., offset=.3, key='TNS:flat_control')])
+    review, top, _, _ = s.evaluate(pd.concat([rising, flat]), data, config, ASOF)
+    target = review.set_index('object_key').loc['TNS:example']
+    assert target.selected and target.measured_blue and target.trend == 'rising'
+    assert target.rank_colour_value == pytest.approx(.15)
+    assert top.object_key.iloc[0] == 'TNS:example'
+
+
+def test_tight_blue_preference_never_changes_the_red_rejection(config):
+    # Nominally red but too uncertain for the established hard veto.
+    colours = [dict(survey='ZTF', pair='g-r', colour=.65, error=.2,
+                    limit=.3, mjd=ASOF-.2, dt=.1)]
+    for preference in (.3, .2, .1):
+        config['ranking']['blue_preference']['g-r'] = preference
+        evidence = s.colour_evidence(colours, config, ASOF)
+        assert not evidence['colour_rejected']
+        assert evidence['rank_colour_limit'] == preference
+    colours[0]['colour'] = .15
+    config['ranking']['blue_preference']['g-r'] = .1
+    strict = s.colour_evidence(colours, config, ASOF)
+    config['ranking']['blue_preference']['g-r'] = .2
+    broad = s.colour_evidence(colours, config, ASOF)
+    assert not strict['measured_blue'] and broad['measured_blue']
+    assert not strict['colour_rejected'] and not broad['colour_rejected']
+
+
 @pytest.mark.parametrize('survey',['LSST','ZTF'])
 @pytest.mark.parametrize('label',['AGN','SN','NT','Unknown','Unclassified'])
 def test_ml_agn_sn_nt_and_unknown_are_kept_in_both_surveys(config,survey,label):

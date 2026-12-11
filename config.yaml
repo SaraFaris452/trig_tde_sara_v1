@@ -4,7 +4,7 @@ selector:
   owner: Sara Faris
   chpc_username: u6080952
   repo: https://github.com/SaraFaris452/trig_tde_sara_v1
-  tag: 0.4.2
+  tag: 0.4.3
   mode: singular
 discovery:
   lookback_days: 30.0
@@ -69,10 +69,14 @@ cuts:
   max_colour_error: 0.25
 ranking:
   top_n: 30
-  colour_weight: 0.5
-  rise_weight: 0.5
+  # Ranking preferences only. The cuts section retains the separate red veto.
+  blue_preference:
+    g-r: 0.2
+    r-i: 0.1
+    i-z: 0.1
+  colour_weight: 0.65
+  rise_weight: 0.35
   colour_scale_mag: 0.15
-  rise_scale_mag_per_day: 0.05
   ea_bonus: 0.0
   ep_bonus: 0.0
   tde_bonus: 0.01

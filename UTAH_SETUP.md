@@ -1,14 +1,14 @@
-# Update and recover on Utah — v0.4.2
+# Update and check on Utah — v0.4.3
 
-1. Extract the v0.4.2 update ZIP on your Mac and upload its extracted contents
+1. Extract the v0.4.3 update ZIP on your Mac and upload its extracted contents
    to the root of the existing GitHub repository. Commit the upload. In
    particular replace selector.py, config.yaml and run_utah.sh together.
 2. In the existing Utah project directory run this block once:
 
 ```bash
 git pull --ff-only &&
-.venv/bin/python -c 'import selector; assert selector.VERSION == "0.4.2", "Wrong version: stop"; print(selector.VERSION)' &&
-TDE_RECOVER_RUN=20261210T104011_216486-0700 sbatch slurm_live.sbatch
+.venv/bin/python -c 'import selector; assert selector.VERSION == "0.4.3", "Wrong version: stop"; print(selector.VERSION)' &&
+TDE_RECOVER_RUN=20261210T121807_880285-0700 sbatch slurm_live.sbatch
 ```
 
 Do not continue after a Git error; preserve local changes. No reset, new clone,
@@ -37,7 +37,22 @@ sacct -M notchpeak -j NEW_JOB_ID --format=JobID,State,ExitCode,Elapsed
 
 The log prints the new output folder and target count. Open its
 ranked_candidates.csv, candidate_audit.csv, atlas_status.csv and validation.json.
+`Final exported targets: 30; ML rejections: 5` means 30 retained for export
+and 5 removed by ML. The number after ML rejections is not the target count.
 Exit 3 means partial coverage with saved output, not necessarily zero targets.
+
+To verify how many targets were written, replace NEW_OUTPUT_FOLDER:
+
+```bash
+.venv/bin/python - <<'PY'
+import json
+from pathlib import Path
+folder = Path("NEW_OUTPUT_FOLDER")
+v = json.loads((folder / "validation.json").read_text())
+print("Final observing targets:", v["targets"])
+print("ML rejections:", v["selection_summary"]["assessment_counts"].get("ml_rejected", 0))
+PY
+```
 
 ATLAS is asynchronous. After recovery finishes, use the actual new folder:
 
