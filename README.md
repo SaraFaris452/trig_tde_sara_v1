@@ -1,9 +1,16 @@
-# Sara's TDE selector — version 0.4.5
+# Sara's TDE selector — version 0.4.6
 
 Find TNS-reported nuclear transients active within the last 30 days using
 LSST/ZTF discovery and available calibrated TNS/LSST/ZTF/ATLAS photometry.
 Initial discovery m≤23; final latest usable detection m≤21. Keep the top 30
 eligible targets and preserve the remaining provisional pool.
+
+Valid, current live runs write `*_meta.yaml` for TheBroom by default. Run names
+use whole seconds, for example `20261211T071744-0700`; the YAML start/datafile
+times also omit fractional seconds. Observation MJDs retain their precision.
+Coverage/readiness issues remain in validation.json and the prototype metadata.
+Offline/demo, invalid-schema or stale runs stay outside the Collector pattern.
+The optional `--publish` flag retains its strict all-readiness-checks gate.
 
 Available cached ML predictions are loaded before ranking, even if the network
 stage has no time left. New ML requests receive their allowance after the first
@@ -134,7 +141,8 @@ Submit only once. Read the log with the new job ID. No Python dependency change
 is required. Keep the existing environment, private credentials, cache and batch
 file. See UTAH_SETUP.md and VALIDATION.md.
 
-Draft output is not Collector registration. Daily scheduling at 11:00 Utah
+The metadata filename enables Collector testing; it is not confirmation of
+telescope scheduling or scientific classification. Daily scheduling at 11:00 Utah
 local time remains separate. Exit 3 means output saved with partial source
 coverage; inspect the target count and validation rather than inferring zero
 from Slurm's FAILED status.

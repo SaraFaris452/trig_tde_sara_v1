@@ -32,7 +32,7 @@ tde_completed="$(ssh "${tde_ssh_options[@]}" -- "$tde_remote" \
   "find ${tde_root_quoted} -mindepth 2 -maxdepth 2 -type f -name config_used.yaml -path ${tde_pattern_quoted} -print | LC_ALL=C sort | tail -n 1")"
 tde_run_path="${tde_completed%/config_used.yaml}"
 tde_run_name="${tde_run_path##*/}"
-if [[ ! "$tde_run_name" =~ ^[0-9]{8}T[0-9]{6}_[0-9]{6}[-+][0-9]{4}$ ]]; then
+if [[ ! "$tde_run_name" =~ ^[0-9]{8}T[0-9]{6}(_[0-9]{6})?[-+][0-9]{4}(_[0-9]+)?$ ]]; then
   echo 'No completed timestamped Utah run found, or unexpected SSH output. See MAC_SETUP.md for manual copying.' >&2
   exit 1
 fi

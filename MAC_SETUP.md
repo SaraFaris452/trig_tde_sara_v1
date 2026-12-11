@@ -193,6 +193,11 @@ The run's `review/` directory contains:
 - `review_summary.csv`: the ranked measurements and ATLAS/ML status for Excel.
 - `review_summary.json`: source cutoff, target count and review provenance.
 
+New run directory/file timestamps omit fractional seconds, and valid current
+live metadata ends in _meta.yaml. The Utah download helper also accepts the
+older names containing fractional seconds. Offline replay/demo metadata keeps
+the draft suffix so those outputs are distinct from live Collector inputs.
+
 Main plots use the selector's own 0.5-day flux binning, quality cuts,
 calibration rules and exposure deduplication. Survey/filter/reference series
 remain separate. Positive detections have magnitude error bars; low-S/N

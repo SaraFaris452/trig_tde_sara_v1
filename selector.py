@@ -41,7 +41,7 @@ from astropy.time import Time
 from astropy.utils import iers
 from dotenv import load_dotenv
 iers.conf.auto_download = False
-VERSION = "0.4.5"
+VERSION = "0.4.6"
 LOG = logging.getLogger("trig_tde_sara")
 ENDPOINTS = {"LSST": "https://api.lasair.lsst.ac.uk/api", "ZTF": "https://lasair-ztf.lsst.ac.uk/api"}
 DEFAULTS = {
@@ -2880,22 +2880,26 @@ def export_run(folder, review, top, bins, photometry, colours, reports, history_
         publication_issues.append("Offline replay of saved observations; not a current live run" if mode == "replay" else "Synthetic demo run")
     if any(event.get("stage") in {"ATLAS_refresh", "saved_run_recovery"} for event in runtime.events):
         publication_issues.append("Saved-input recovery/refresh reused earlier discovery and TNS classifications")
-    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", selector["repo"]):
+    real_repo = bool(re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", selector["repo"]))
+    if not real_repo:
         publication_issues.append("Real GitHub repository URL has not been configured")
     if not config["observing"]["ir_policy_confirmed"]:
         publication_issues.append("IR brightness F is a prototype setting; confirm the BOSS policy")
-    if observed - as_of > config["cuts"]["max_current_mag_age_days"] or as_of > observed + 60 / 86400:
+    current_cutoff = not (observed - as_of > config["cuts"]["max_current_mag_age_days"] or as_of > observed + 60 / 86400)
+    if not current_cutoff:
         publication_issues.append("Search cutoff is too old or in the future for a current collector run")
     if runtime.issues:
         publication_issues.append("Incomplete input coverage; see source_issues")
     publication_issues.extend(schema_issues)
     if not len(top) and len(review) and "selected" in review and review.selected.any():
         publication_issues.append("Unexpected empty shortlist")
-    # The draft has exactly the documented selector_run keys. A draft suffix
-    # keeps unregistered test output outside the Collector's *_meta.yaml pattern.
+    # Tom's Collector convention applies to valid current live runs, including
+    # development/testing. Readiness issues remain explicit, and --publish
+    # retains its stricter all-checks-passed requirement.
+    publication_checks_passed = mode == "live" and not publication_issues
     meta = {"selector_run": {"selector": name, "repo": selector["repo"], "tag": selector["tag"],
-        "time_started": started.astimezone(ZoneInfo("America/Denver")).isoformat(),
-        "time_datafile": datetime.now(ZoneInfo("America/Denver")).isoformat(),
+        "time_started": started.astimezone(ZoneInfo("America/Denver")).isoformat(timespec="seconds"),
+        "time_datafile": datetime.now(ZoneInfo("America/Denver")).isoformat(timespec="seconds"),
         "chpc_username": selector["chpc_username"], "mode": "singular", "datafile": stem + "_targets.csv",
         "cmd": shlex.join([sys.executable] + sys.argv), "logfile": "run.log"},
         "bandpasses": bandpasses,
@@ -2903,10 +2907,12 @@ def export_run(folder, review, top, bins, photometry, colours, reports, history_
             "search_end_mjd_utc": as_of, "top_n_requested": config["ranking"]["top_n"],
             "targets_returned": len(observing), "provisional_candidates": len(provisional), "source_issues": runtime.issues,
             "publication_issues": publication_issues,
+            "publication_checks_passed": publication_checks_passed,
             "atlas_note": "New jobs apply only to pre-ATLAS top candidates; pending jobs are not awaited",
             "ranking": config["ranking"], "cuts": config["cuts"],
             "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}}
-    suffix = "_meta.yaml" if publish and not publication_issues else "_draft.yaml"
+    live_metadata = mode == "live" and real_repo and current_cutoff and not schema_issues
+    suffix = "_meta.yaml" if live_metadata and (not publish or publication_checks_passed) else "_draft.yaml"
     meta_path = folder / (stem + suffix)
     # Publish marker is written last, after the complete CSV and diagnostics.
     atomic_text(meta_path, yaml.safe_dump(meta, sort_keys=False, allow_unicode=True))
@@ -2921,6 +2927,7 @@ def export_run(folder, review, top, bins, photometry, colours, reports, history_
                "assessment_counts": {str(k): int(v) for k, v in review.assessment_state.value_counts().items()} if "assessment_state" in review else {}}
     validation = {"mode": mode, "targets": len(observing), "selection_summary": summary, "target_schema_issues": schema_issues,
                   "source_issues": runtime.issues, "publication_issues": publication_issues,
+                  "publication_checks_passed": publication_checks_passed,
                   "collector_marker_written": suffix == "_meta.yaml", "metadata": meta_path.name,
                   "paths": paths, "events": runtime.events}
     json_file(folder / "validation.json", validation)
@@ -3014,6 +3021,20 @@ def utc_cutoff(value):
     return float(Time(parsed.astimezone(timezone.utc)).mjd)
 
 
+def create_run_folder(output, started):
+    """Second-resolution Utah run ID; a rare collision gets a simple counter."""
+    stamp = started.astimezone(ZoneInfo("America/Denver")).strftime("%Y%m%dT%H%M%S%z")
+    output = Path(output)
+    for counter in range(1, 1001):
+        folder = output / (stamp if counter == 1 else f"{stamp}_{counter}")
+        try:
+            folder.mkdir(parents=True, exist_ok=False)
+            return folder
+        except FileExistsError:
+            continue
+    raise ValueError("Too many selector runs share the same second")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["demo", "live", "replay"], default="live")
@@ -3028,7 +3049,7 @@ def main(argv=None):
     parser.add_argument("--no-atlas", action="store_true")
     parser.add_argument("--review", action="store_true", help="Generate an offline interactive light-curve page and PDF after export")
     parser.add_argument("--open-review", action="store_true", help="Generate the review and open it in this computer's browser")
-    parser.add_argument("--publish", action="store_true", help="Write Collector *_meta.yaml only when configuration and coverage checks pass")
+    parser.add_argument("--publish", action="store_true", help="Require all publication checks to pass (strict mode)")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent
     started = datetime.now(timezone.utc)
@@ -3061,10 +3082,9 @@ def main(argv=None):
             config["atlas"]["enabled"] = False
         output = resolve_path(args.output_root or config["runtime"]["output_root"], root)
         cache = resolve_path(args.cache_dir or config["runtime"]["cache_dir"], root)
-        stamp = started.astimezone(ZoneInfo("America/Denver")).strftime("%Y%m%dT%H%M%S_%f%z")
-        folder = output / stamp
-        folder.mkdir(parents=True, exist_ok=False)
+        folder = create_run_folder(output, started)
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S%z",
             handlers=[logging.StreamHandler(), logging.FileHandler(folder / "run.log")], force=True)
         as_of = replay[4] if replay else refreshed[4] if args.recover_run else explicit_cutoff if explicit_cutoff is not None else float(Time(started).mjd)
         runtime = Runtime(config, cache)

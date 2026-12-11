@@ -1,9 +1,24 @@
-# Validation — v0.4.5
+# Validation — v0.4.6
 
-Checked against the supplied data and 11 December diagnostics. **168 automated tests passed**; Python compilation,
+Checked against the supplied data and 11 December diagnostics. **178 automated tests passed**; Python compilation,
 pyflakes, Bash syntax and Git whitespace checks passed. There is one harmless
 pandas FutureWarning in a mocked empty-TNS fixture. Core dependencies are unchanged;
 optional plotting packages are listed separately below.
+
+## v0.4.6 metadata-format checks
+
+Tom reported that the tested target files passed the checks currently in
+TheBroom and requested shorter timestamps and the _meta.yaml suffix. The
+new tests verify compact second-resolution run IDs, unique same-second
+folders, second-resolution YAML dates, unchanged fractional MJD cutoffs,
+matching datafile pointers, valid live test metadata with visible coverage
+warnings, offline/demo separation and rejection of invalid/stale metadata.
+Explicit --publish mode still refuses incomplete publication checks.
+
+The Mac Utah-download helper is exercised with mocked SSH/scp for both older
+fractional-second names and the new compact names, including collision
+counters. No real SSH connection, Collector ingestion or telescope action is
+performed by these tests. The existing ML, ATLAS and ranking tests still pass.
 
 ## 11 December: confirmed workflow failures and regressions
 

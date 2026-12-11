@@ -1,13 +1,13 @@
-# Update and recover on Utah — v0.4.5
+# Update and recover on Utah — v0.4.6
 
-1. Extract the v0.4.5 update ZIP on your Mac and upload its extracted contents
+1. Extract the v0.4.6 update ZIP on your Mac and upload its extracted contents
    to the root of the existing GitHub repository. Commit the upload. In
    particular replace selector.py, config.yaml and run_utah.sh together.
 2. In the existing Utah project directory run this block once:
 
 ```bash
 git pull --ff-only &&
-.venv/bin/python -c 'import selector; assert selector.VERSION == "0.4.5", "Wrong version: stop"; print(selector.VERSION)' &&
+.venv/bin/python -c 'import selector; assert selector.VERSION == "0.4.6", "Wrong version: stop"; print(selector.VERSION)' &&
 TDE_RECOVER_RUN=20261211T071744_430746-0700 sbatch slurm_live.sbatch
 ```
 
@@ -37,6 +37,10 @@ sacct -M notchpeak -j NEW_JOB_ID --format=JobID,State,ExitCode,Elapsed
 
 The log prints the new output folder and target count. Open its
 ranked_candidates.csv, candidate_audit.csv, atlas_status.csv and validation.json.
+New folders use compact whole-second names such as 20261211T071744-0700.
+For valid current live outputs, the nightly metadata file ends in _meta.yaml,
+as requested by Tom for TheBroom. The metadata's datafile points to the matching
+targets CSV. Coverage warnings and publication readiness remain explicit.
 `Final exported targets: 30; ML rejections: 5` means 30 retained for export
 and 5 removed by ML. The number after ML rejections is not the target count.
 Exit 3 means partial coverage with saved output, not necessarily zero targets.
@@ -83,4 +87,4 @@ sbatch slurm_live.sbatch
 
 Credentials stay outside GitHub at ~/TDE_private/credentials.env, mode 600.
 The existing .venv and dependencies are unchanged. Daily scheduling and
-Collector registration are not enabled by this update.
+production observing are separate from creating metadata for Collector testing.

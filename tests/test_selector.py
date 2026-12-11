@@ -731,6 +731,7 @@ def test_pending_atlas_is_not_duplicated_after_the_refresh_interval(config, tmp_
 
 
 def test_atlas_only_refresh_rescues_brightness_without_other_services(config, tmp_path, monkeypatch):
+    monkeypatch.setattr(s.Time, 'now', classmethod(lambda cls: cls(ASOF, format='mjd')))
     source = tmp_path / "old_run"
     source.mkdir()
     named_target().to_csv(source / "candidate_audit.csv", index=False)
@@ -756,7 +757,9 @@ def test_atlas_only_refresh_rescues_brightness_without_other_services(config, tm
     observing = pd.read_csv(run / "observing_candidates.csv")
     assert observing.latest_mag.iloc[0] == pytest.approx(20.)
     assert observing.latest_survey.iloc[0] == "ATLAS"
-    assert not validation["collector_marker_written"]
+    assert validation["collector_marker_written"]
+    assert validation["metadata"].endswith("_meta.yaml")
+    assert not validation["publication_checks_passed"]
 
 
 def test_live_retrieval_retains_successes_and_defers_only_the_limited_survey(config, tmp_path, monkeypatch):
@@ -1234,6 +1237,7 @@ def test_live_ml_precedes_tns_and_tns_reserves_output_time(config,tmp_path,monke
 
 
 def test_saved_run_recovery_avoids_discovery_reuses_cutoff_and_requests_only_top10(config,tmp_path,monkeypatch):
+    monkeypatch.setattr(s.Time, 'now', classmethod(lambda cls: cls(ASOF, format='mjd')))
     source=tmp_path/'failed_run';source.mkdir()
     candidates,phot,_,_=s.demo_data(config,ASOF)
     candidates['ml_status']='not_requested';candidates['ml_probabilities']='[]'
@@ -1265,7 +1269,9 @@ def test_saved_run_recovery_avoids_discovery_reuses_cutoff_and_requests_only_top
     assert validation['targets']==30 and len(submissions)==10
     assert len(ranked)==30 and ranked.ml_veto.eq(False).all()
     assert validation['events'][0]['stage']=='saved_run_recovery'
-    assert not validation['collector_marker_written']
+    assert validation['collector_marker_written']
+    assert validation['metadata'].endswith('_meta.yaml')
+    assert not validation['publication_checks_passed']
 
 
 def test_2018lvk_atat_cv_veto_wins_over_stamp_sn_and_weak_bhrf_cv(config):

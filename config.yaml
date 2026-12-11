@@ -4,7 +4,7 @@ selector:
   owner: Sara Faris
   chpc_username: u6080952
   repo: https://github.com/SaraFaris452/trig_tde_sara_v1
-  tag: 0.4.5
+  tag: 0.4.6
   mode: singular
 discovery:
   lookback_days: 30.0
