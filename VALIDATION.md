@@ -1,4 +1,52 @@
-# Validation — v0.4.6
+# Validation — v0.4.7
+
+**196 automated tests passed**, with unmocked HTTP forbidden. The existing
+pandas FutureWarning occurs in a mocked empty-TNS fixture. Compilation,
+pyflakes, shell syntax and whitespace checks accompany this release. No real
+ATLAS jobs or other astronomy service requests were made for these checks.
+
+The new tests cover full-pool ML (including objects below the top 30), both
+survey counterparts, stale/corrupt caches, failed/empty classifier refreshes,
+per-family replacement, attempted versus completed checks, and ordering ML
+before histories. They reproduce the deadline failure behind the uploaded
+v0.4.6 run: optional counterpart matching cannot consume the later ML budget.
+
+ATLAS tests use a simulated clock. Both early-ready and never-ready paths save
+final output; the timeout path preserves existing photometry and output time.
+The provisional snapshot has only draft metadata, and the final parent
+metadata is written after polling. Retry-After can exceed the waiting budget
+without further requests. Slurm templates are checked for 45 minutes and
+executing the selector directly, rather than submitting a nested batch job.
+
+## Controlled check of Sara's newest uploaded run
+
+Input: 20261211T101911-0700, verified as v0.4.6 by its source hash. Its actual
+output had 29/30 final candidates with zero ML records/not_requested.
+
+A controlled offline check reused that run's saved observations at its original
+cutoff. Saved classifier responses were supplied for known examples and
+previously checked objects. Missing-response scenarios were mocked, not queried;
+this is not a new live survey result or proof of current provider availability.
+
+- 20-day scope: 561 eligible canonical candidates / 565 native counterparts.
+- Every simulated lookup completed, with genuine-no-classifier scenarios kept.
+- Six previously reported contaminants were vetoed by their saved full-model
+  probabilities: 2022wlz, 2019plg, 2024zul, 2018lvk, 2018hnx and 2026aaac.
+- 2026wlj remained eligible with saved ATAT CV/Nova=0.24567196, below the
+  explicitly retained >0.3 stellar veto. It ranked tenth in this controlled check.
+- Thirty observing targets were supported by this saved-data scenario.
+  The live run may differ; there is no forced padding to thirty.
+
+A fresh Utah run is still needed to verify live service coverage, first-night
+runtime and the installed 45-minute resource setting. The current output
+continues to record gaps and source warnings. ML is not a guarantee of purity.
+
+## Earlier validation history
+
+The following sections describe previous versions and their frozen-data tests;
+current operation is documented in README.md and UTAH_SETUP.md.
+
+## Historical v0.4.6 validation
 
 Checked against the supplied data and 11 December diagnostics. **178 automated tests passed**; Python compilation,
 pyflakes, Bash syntax and Git whitespace checks passed. There is one harmless

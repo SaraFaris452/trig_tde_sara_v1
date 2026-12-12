@@ -1,14 +1,14 @@
-# Any latest full classifier may veto: stellar >0.3, QSO/blazar >0.5. ML AGN/SN/NT/missing retained.
+# Every eligible candidate is checked first. Stellar >0.3, QSO/blazar >0.5; ML AGN/SN/NT/missing retained.
 selector:
   name: trig_tde_sara
   owner: Sara Faris
   chpc_username: u6080952
   repo: https://github.com/SaraFaris452/trig_tde_sara_v1
-  tag: 0.4.6
+  tag: 0.4.7
   mode: singular
 discovery:
-  lookback_days: 30.0
-  pool_days: 30.0
+  lookback_days: 20.0
+  pool_days: 20.0
   surveys:
   - LSST
   - ZTF
@@ -22,6 +22,7 @@ discovery:
   crossmatch_radius_arcsec: 0.7
   mag_limit: 23.0
   history_batch_size: 10
+  counterpart_max_seconds: 90.0
 cuts:
   mag_limit: 21.0
   nuclear_radius_arcsec: 1.0
@@ -43,7 +44,7 @@ cuts:
     i-z: 0.2
   colour_dt_days: 1.0
   colour_sigma: 2.0
-  rise_window_days: 30.0
+  rise_window_days: 20.0
   min_rise_span_days: 0.5
   min_rise_bins: 2
   trend_sigma: 2.0
@@ -99,12 +100,15 @@ tns:
   min_request_interval_seconds: 3.0
   max_new_objects: 30
   max_seconds: 90.0
+  snapshot_max_seconds: 90.0
 atlas:
   enabled: true
   top_n: 10
   lookback_days: 120.0
   refresh_days: 1.0
   max_pending_checks: 10
+  wait_for_results: true
+  poll_seconds: 60.0
 observing:
   cadence: dark_1x4
   n_exposures: 4
@@ -120,13 +124,13 @@ runtime:
   hourly_budget: 85
   request_budget: 80
   timeout_seconds: 30
-  max_runtime_seconds: 1050.0
+  max_runtime_seconds: 2400.0
   history_cache_hours: 168.0
-  reserve_output_seconds: 120.0
-  reserve_atlas_seconds: 180.0
+  reserve_output_seconds: 180.0
+  reserve_atlas_seconds: 600.0
 ml:
   enabled: true
-  max_targets: 240
+  max_targets: 10000
   cache_hours: 24.0
   contaminant_probability: 0.5
   contaminant_classes:
@@ -158,7 +162,9 @@ ml:
   - EW
   - RRLab
   - RRLc
-  max_seconds: 90.0
+  max_seconds: 600.0
+  shortlist_max_seconds: 90.0
+  stale_cache_hours: 720.0
   stellar_probability: 0.3
   stellar_classes:
   - CV
@@ -198,4 +204,4 @@ alerce:
   min_interval_seconds: 0.5
   max_requests: 1200
   max_lag_days: 1.0
-  max_seconds: 480.0
+  max_seconds: 600.0

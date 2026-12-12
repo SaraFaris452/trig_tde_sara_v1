@@ -1,148 +1,104 @@
-# Sara's TDE selector — version 0.4.6
+# Sara's TRIGGER TDE selector — v0.4.7
 
-Find TNS-reported nuclear transients active within the last 30 days using
-LSST/ZTF discovery and available calibrated TNS/LSST/ZTF/ATLAS photometry.
-Initial discovery m≤23; final latest usable detection m≤21. Keep the top 30
-eligible targets and preserve the remaining provisional pool.
+Find TNS-reported nuclear transients active within the last **20 days**.
+Check ML for the eligible candidate pool, retrieve usable LSST/ZTF/TNS light
+curves, rank candidates, request/reuse ATLAS for the top ten, wait within the
+run budget and rerank the full retained pool. Export **up to 30** observing
+targets. The main selector remains one Python file.
 
-Valid, current live runs write `*_meta.yaml` for TheBroom by default. Run names
-use whole seconds, for example `20261211T071744-0700`; the YAML start/datafile
-times also omit fractional seconds. Observation MJDs retain their precision.
-Coverage/readiness issues remain in validation.json and the prototype metadata.
-Offline/demo, invalid-schema or stale runs stay outside the Collector pattern.
-The optional `--publish` flag retains its strict all-readiness-checks gate.
+## Timing and output
 
-Available cached ML predictions are loaded before ranking, even if the network
-stage has no time left. New ML requests receive their allowance after the first
-photometric fit; ML-only updates reuse those photometric features. A configured
-three minutes is reserved for ATLAS, separately from output time. Star vetoes
-are applied before colour/rise ranking; ML AGN/SN/missing cases remain allowed.
+The daily schedule is 11:00 Utah time on Notchpeak. Both Slurm templates allow
+one CPU, 4 GB and **45 minutes**. The selector's **40-minute total budget**
+includes discovery, ML, histories and ATLAS waiting. Polling stops by minute
+37 to reserve three minutes for recalculation/export. Export earlier when
+all watched tasks finish. ATLAS completion within this interval is not guaranteed.
 
-## Mac runs and light-curve review
+Save an early snapshot under provisional/ with *_draft.yaml. Final valid live
+*_meta.yaml is written only after the ATLAS stage. Incorporate completed
+results even if other requests remain queued. Other retained candidates stay
+available when only ten receive ATLAS requests. Pending jobs remain cached.
 
-See [MAC_SETUP.md](MAC_SETUP.md) for one-time local setup. Use the same GitHub
-repository with optional plotting packages from requirements-review.txt:
+Follow [UTAH_SETUP.md](UTAH_SETUP.md) to upgrade the existing checkout and
+[MAC_SETUP.md](MAC_SETUP.md) for local execution and light-curve review.
+Credentials stay outside GitHub at ~/TDE_private/credentials.env.
 
-```bash
-bash review_utah.sh                    # Download Utah's latest list and view it locally
-bash run_local.sh --open-review         # A fresh live run on the Mac
-bash run_local.sh --replay-latest ~/TDE_selector_runs/utah --open-review
-```
+## Science rules
 
-The last command tests your local parameters on saved observations. Reviews
-contain an interactive HTML page and a PDF/CSV for every final observing target,
-including available ATLAS data. The viewer preserves signed flux and labels
-pending ATLAS jobs. Saved-data review/replay makes no new astronomy API calls.
-Local runs use the selection and ranking rules below.
+- TNS reported; Sherlock NT/SN; nuclear offset <1 arcsec. Exclude ambiguous
+  positions, known stellar TNS types, confirmed TNS SNe and configured known
+  AGN context. ML AGN is a separate prediction and is retained.
+- Initial magnitude <=23; final observing magnitude <=21 from the latest
+  usable calibrated transient detection within the 20-day active window.
+  Detections older than three days are flagged; that age is not a hard veto.
+- Use difference/host-subtracted photometry and half-day inverse-variance
+  flux bins. Magnitude features require S/N>=5. Preserve signed flux limits.
+  Different surveys, filters and references do not form an artificial slope.
+- Determine temporal behaviour from independent flux changes in the last
+  six days. Keep flat/mixed/possible/uncertain and insufficient cases; reject
+  convincing fading. Fits measure interval-average rise rates. Reduced chi2
+  only adds a flag. Reject a positive rate whose two-sigma lower bound is >0.4
+  mag/day. No arbitrary preference for ever slower positive fitted rates.
+- Prefer g-r<=0.2; use r-i<=0.1 or i-z<=0.1 when reliable g-r is unavailable.
+  Pair same-survey measurements within one day. Missing/slightly red colours
+  remain lower priority. A recent primary colour >0.6 in g-r, or >0.5 in the
+  fallback pairs, is vetoed only when its two-sigma lower bound also exceeds
+  the broad comparison limit (0.3/0.2/0.2).
+- Rank with 0.65*colour + 0.35*rising evidence, +0.03 for supported brightening
+  over >15 days, and at most 0.01*P(TDE) from fresh ML. Blue rising/possible/mixed
+  candidates lead. Merit is relative rank, not P(TDE). E+A/EP do not affect merit.
 
-## Scientific rules
+The 20-day settings limit discovery, the reused candidate pool and feature
+history. Longer raw light curves and ATLAS history remain available for
+inspection. Existing saved runs and caches are not deleted by the upgrade.
 
-- Sherlock NT/SN and offset <1 arcsec; exclude confirmed TNS SNe and known
-  non-TDE context. An ML AGN prediction is not a known-AGN context classification.
-- Keep rising, possible-rise, mixed, flat and uncertain cases. Missing colours
-  or rates do not reject candidates. Reject convincing recent fading and very
-  red primary colours. Use reliable g−r first, then r−i/i−z when needed.
-- Prefer g−r≤0.2 or fallback r−i/i−z≤0.1 in ranking. Bluer values, including
-  g−r≤0.1, receive progressively higher colour scores. Mild redness is retained lower.
-  `ranking.blue_preference` controls this priority separately from rejection.
-  The existing `cuts.blue_limits` (0.3/0.2/0.2) remain the broad comparison
-  levels for the strong-red significance check; changing ranking preferences
-  never changes the scientific pool membership.
-  A current reliable g−r>0.6 or fallback colour>0.5 is rejected only with
-  supporting uncertainty evidence. Keep the usual i−z colour sign.
-- Use 0.5-day flux bins and independent epochs. Fits measure rise rates;
-  reduced χ² never decides whether an object rises. A 2σ lower rate bound
-  above 0.4 mag/day is excluded.
-- Rank measured blue rising/possible/mixed candidates first. Order the rest
-  by their combined score so a red possible-riser cannot bypass the colour
-  penalty and overtake a blue flat object merely because of its trend label.
-  The score is 0.65×colour + 0.35×rise evidence + bonuses. Rise evidence is
-  1 for rising, 0.75 for possible/mixed, and 0.5 for flat/uncertain/missing.
-  A 0.3 mag/day rise receives the same rate priority as a 0.03 mag/day rise
-  with the same colour and trend evidence. Fits still report their rates.
-  A supported >15-day brightening baseline adds 0.03; TDE probability adds
-  at most 0.01. The old rise_scale_mag_per_day option is accepted only for
-  configuration compatibility and no longer affects the ranking.
+## ML coverage
 
-The six-day window is the last six days before the data cutoff. Rates use
-the actual observed span within that window, separately for each compatible
-survey/filter/reference series. The preceding 30-day feature history remains
-available for the extended-rise evidence. This is not a fit to the first six
-days after discovery. Flat or plateau cases remain in the retained pool.
+Check every eligible recent TNS nuclear candidate before expensive history
+retrieval. Check each available LSST/ZTF counterpart. Reuse fresh cached
+responses; otherwise request public ALeRCE probabilities. Evaluate all returned
+full classifier families using their latest versions; conditional taxonomy
+branches are not independent classifiers.
 
-## Exact ML policy — both LSST and ZTF
+- Any stellar/CV/nova/YSO/VS/stellar-variable probability **strictly >0.3**
+  vetoes. QSO/quasar/blazar/BL Lac use **strictly >0.5**. Equality stays.
+- ML AGN/SN/NT and genuinely absent classifications remain allowed.
+- Stamp SN cannot override a veto from another full light-curve classifier.
+- 2026wlj's saved ATAT CV/Nova=0.24567196 is below the explicitly retained 0.3
+  veto. There is no target-name exception or blacklist.
+- Expired model evidence remains labelled last-known for at most 30 days
+  while refreshing. Failed/empty refreshes cannot erase known contamination.
+  A new prediction supersedes the same classifier family; a fresh stamp SN
+  does not erase an unrefreshed LC CV prediction. Stale TDE scores add no bonus.
 
-**Keep AGN, all SN classes, NT, unknown and missing/unavailable predictions.**
-Check the latest full output from **every available classifier**. Reject if
-any gives CV/nova, YSO, VS or another configured stellar-variable probability
-strictly **>0.3**. QSO/quasar and blazar/BL Lac use **>0.5**. Equality stays.
-An SN prediction never overrides a contaminant veto from another classifier.
-A TDE probability adds at most **0.01** to the score. No TDE class means zero
-bonus, not rejection or a reduction in base score.
+Logs and ml_status.csv distinguish attempted/completed lookups, cache use,
+no classifier, failures and deferred requests. Provider outages/limits can
+prevent completion; the code reports this instead of claiming all objects
+were checked. Missing ML alone does not force an empty observing list.
+ML cannot guarantee removal of every star or confirm a TDE classification.
 
-Use the latest version within each classifier family and native source.
-ATAT, BHRF, older full light-curve and stamp model families all get a vote;
-there is no preferred-model shortcut. Beta/stable releases of the same BHRF
-family and dated Rubin stamp releases are consolidated to their latest version.
-Conditional taxonomy branches are not independent overall class probabilities.
-All raw model records are saved; `ml_used_classifiers` identifies those used.
-
-In saved responses, ATAT gives 2018lvk CV/Nova≈0.852 despite a stamp SN≈0.994:
-it is rejected. 2026wlj has ATAT CV/Nova≈0.246 and is retained at 0.3; a 0.2
-threshold would remove it. These are checks on the saved responses, not a
-claim that the thresholds establish astrophysical truth. LSST models without
-a TDE class remain eligible and receive no TDE bonus.
-
-**Pending ML never blocks the target export or ATLAS requests.** It is flagged.
-ML runs before optional new TNS photometry requests, which have a time limit;
-time is reserved for writing output. Existing photometry and caches survive.
-
-**E+A, EP and external known-TDE catalogues are disabled in this selector.**
-E+A/EP matches do not affect ranking even if old configuration values remain.
-TNS-reported TDE types may still be recorded as context. Separate future
-selectors can handle E+A/EP counterparts and known-TDE rebrightenings.
-
-## ATLAS and output
-
-Request/reuse ATLAS jobs for the provisional top 10, then incorporate returned
-measurements and rerank the entire retained pool. Do not limit the final list
-to those ten. Queue completion is asynchronous; pending data are not invented.
-
-`ranked_candidates.csv` and `*_targets.csv` contain up to 30 final eligible
-objects. `provisional_candidates.csv` preserves the rest; `candidate_audit.csv`
-explains every decision. Photometry, bins, colours, ML models, ATLAS status and
-coverage are saved separately. A >3-day latest detection carries a refresh flag.
-Outputs are never padded to reach 30. Merit is a rank, not a TDE probability.
-
-Read `validation.json` → `targets` or `selection_summary.observing_targets`
-for the final target count. `assessment_counts.ml_rejected` counts rejected
-objects; it is not the retained or exported target count. The supplied
-20261210T121807_880285-0700 run contains **30 final targets and 5 ML rejections**.
-
-## Recover the failed run without repeating discovery
-
-After uploading these files to GitHub and pulling them on Utah, use:
+## Run and inspect
 
 ```bash
-TDE_RECOVER_RUN=20261211T071744_430746-0700 sbatch slurm_live.sbatch
+sbatch slurm_live.sbatch
 ```
 
-This reuses that run's actual saved light curves and original cutoff, checks ML
-within budget, requests/reuses top-10 ATLAS jobs and writes a new output folder.
-It makes no new Lasair discovery or TNS requests. It does not change the old run.
-To collect finished ATLAS results later without new submissions:
+One manual live run. The installed Slurm recurring entry provides daily runs.
+GitHub updates require git pull on Utah. Resource changes require reinstalling
+that entry too; there is no automatic Git pull inside the job.
 
-```bash
-TDE_REFRESH_RUN=YOUR_RECOVERY_OUTPUT_FOLDER sbatch slurm_live.sbatch
-```
+Options: --no-atlas-wait deliberately submits asynchronously. --refresh-run
+RUN_FOLDER collects ready ATLAS data and reranks saved inputs without discovery,
+TNS downloads or new ATLAS submissions. --recover-run RUN_FOLDER retains the
+original cutoff and can reuse/request top-ten ATLAS jobs. --mode replay
+--replay-run RUN_FOLDER is completely offline with the original data cutoff.
 
-A normal `sbatch slurm_live.sbatch` performs a fresh live search up to now.
-Submit only once. Read the log with the new job ID. No Python dependency change
-is required. Keep the existing environment, private credentials, cache and batch
-file. See UTAH_SETUP.md and VALIDATION.md.
+Inspect final ranked_candidates.csv / observing_candidates.csv (actual final
+up-to-30), candidate_audit.csv (reasons/flags), combined_photometry.csv,
+nightly_bins.csv, trend_series.csv, colour_measurements.csv, ml_status.csv,
+ml_probabilities.csv, atlas_status.csv, validation.json, config_used.yaml and
+run.log. Exit 3 means saved output with coverage warnings, not zero targets.
 
-The metadata filename enables Collector testing; it is not confirmation of
-telescope scheduling or scientific classification. Daily scheduling at 11:00 Utah
-local time remains separate. Exit 3 means output saved with partial source
-coverage; inspect the target count and validation rather than inferring zero
-from Slurm's FAILED status.
+Use --review / --open-review or review_candidates.py for an offline interactive
+viewer and PDF of final candidates, including saved ATLAS data. Plotting needs
+requirements-review.txt; core selector requirements are unchanged.

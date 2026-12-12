@@ -1,0 +1,16 @@
+# BEGIN trig_tde_sara_daily
+#SCRON --job-name=trig_tde_sara_daily
+#SCRON --account=sdss-np
+#SCRON --partition=sdss-np
+#SCRON --qos=sdss-np
+#SCRON --nodes=1
+#SCRON --ntasks=1
+#SCRON --cpus-per-task=1
+#SCRON --mem=4G
+#SCRON --time=00:45:00
+#SCRON --chdir=/uufs/chpc.utah.edu/common/home/sdss10/sdss6work/due/selectors/u6080952/trig_tde_sara
+#SCRON --output=/uufs/chpc.utah.edu/common/home/sdss10/sdss6work/due/selectors/u6080952/trig_tde_sara/slurm-trig_tde_sara-daily-%j.out
+#SCRON --open-mode=append
+#SCRON --export=ALL
+0 11 * * * /bin/bash -lc 'unset TDE_RECOVER_RUN TDE_REFRESH_RUN; exec /bin/bash /uufs/chpc.utah.edu/common/home/sdss10/sdss6work/due/selectors/u6080952/trig_tde_sara/slurm_live.sbatch'
+# END trig_tde_sara_daily

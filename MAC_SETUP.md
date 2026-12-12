@@ -2,7 +2,7 @@
 
 Use the same GitHub repository and the same science configuration as Utah.
 The Mac runner uses a normal Python environment; Slurm and Utah modules are
-only needed for the Utah job. Local runs use the v0.4.3 selection/ranking rules.
+only needed for the Utah job. Local runs use v0.4.7: a 20-day active pool, ML before histories and bounded ATLAS waiting. Use --no-atlas-wait for a deliberately asynchronous local test. Offline review still makes no astronomy API requests.
 
 The update adds three workflows:
 

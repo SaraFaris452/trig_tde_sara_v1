@@ -649,9 +649,9 @@ def test_nested_ml_payload_preserves_model_version_and_caches(config, tmp_path, 
     assert len(calls) == 1
 
 
-def test_discovery_is_30_days_to_23_mag_without_an_early_21_mag_cut(config):
+def test_discovery_is_20_days_to_23_mag_without_an_early_21_mag_cut(config):
     namespace = s.search_namespace(config)
-    assert namespace.lookback_days == 30.
+    assert namespace.lookback_days == 20.
     for survey in ("ZTF", "LSST"):
         query = s.build_lasair_query(survey, namespace, ASOF)
         if survey == "ZTF":
@@ -731,6 +731,10 @@ def test_pending_atlas_is_not_duplicated_after_the_refresh_interval(config, tmp_
 
 
 def test_atlas_only_refresh_rescues_brightness_without_other_services(config, tmp_path, monkeypatch):
+    config['ml']['enabled'] = False
+    config['selector']['repo'] = 'https://github.com/SaraFaris452/trig_tde_sara_v1'
+    config_path = tmp_path / 'atlas_only.yaml'
+    config_path.write_text(yaml.safe_dump(config))
     monkeypatch.setattr(s.Time, 'now', classmethod(lambda cls: cls(ASOF, format='mjd')))
     source = tmp_path / "old_run"
     source.mkdir()
@@ -747,7 +751,7 @@ def test_atlas_only_refresh_rescues_brightness_without_other_services(config, tm
         return lightcurve("ATLAS", "o", ages=(.1,), rate=0., offset=1.), pd.DataFrame([dict(object_key="TNS:example", state="collected", detail="test")])
     monkeypatch.setattr(s, "atlas_histories", atlas)
     result = s.main(["--mode", "live", "--refresh-run", str(source), "--as-of", s.Time(ASOF, format="mjd").isot,
-                     "--config", str(ROOT / "config.yaml"), "--env-file", str(tmp_path / "absent.env"),
+                     "--config", str(config_path), "--env-file", str(tmp_path / "absent.env"),
                      "--output-root", str(tmp_path / "output"), "--cache-dir", str(tmp_path / "cache")])
     assert result == 0
     run = next((tmp_path / "output").iterdir())
@@ -763,6 +767,7 @@ def test_atlas_only_refresh_rescues_brightness_without_other_services(config, tm
 
 
 def test_live_retrieval_retains_successes_and_defers_only_the_limited_survey(config, tmp_path, monkeypatch):
+    config['ml']['enabled'] = False
     config["tns"]["photometry"] = False
     config["discovery"]["tns_seeds"] = False
     cached, calls = {}, []
@@ -1227,6 +1232,14 @@ def test_live_ml_precedes_tns_and_tns_reserves_output_time(config,tmp_path,monke
         calls.append('TNS')
         return dict(objname='2026one',radeg=10.,decdeg=0.,photometry=[],object_type='',name_prefix='AT')
     monkeypatch.setattr(s,'screen_shortlist_ml',classify)
+    def cohort(candidates,review,runtime,**kwargs):
+        calls.append('ML')
+        candidates=candidates.copy()
+        candidates['ml_status']='no_classifications'
+        candidates['ml_lookup_attempted']=True
+        candidates['ml_lookup_completed']=True
+        return candidates,pd.DataFrame(),pd.DataFrame()
+    monkeypatch.setattr(s,'fetch_ml',cohort)
     monkeypatch.setattr(s,'tns_object',tns)
     runtime=s.Runtime(config,tmp_path)
     runtime.started-=config['runtime']['max_runtime_seconds']-seconds_left
@@ -1251,6 +1264,8 @@ def test_saved_run_recovery_avoids_discovery_reuses_cutoff_and_requests_only_top
         for index,row in result.iterrows():
             if row.object_key in requested_keys:
                 result.loc[index,'ml_status']='available'
+                result.loc[index,'ml_lookup_attempted']=True
+                result.loc[index,'ml_lookup_completed']=True
                 result.loc[index,'ml_probabilities']=json.dumps([dict(classifier_name='model',class_name='AGN',probability=.99)])
         return result,pd.DataFrame(),pd.DataFrame()
     monkeypatch.setattr(s,'fetch_ml',classify)
@@ -1352,7 +1367,9 @@ def test_expired_cached_scores_are_not_presented_as_fresh(config,tmp_path):
     os.utime(path,(stale,stale))
     data=named_target(native_keys='ZTF:ZTF26cached',ml_status='not_requested',ml_probabilities='[]')
     result=s.load_cached_ml(data,s.Runtime(config,tmp_path))
-    assert result.ml_status.iloc[0]=='not_requested' and result.ml_probabilities.iloc[0]=='[]'
+    assert result.ml_status.iloc[0]=='available_stale'
+    assert s.ml_assessment(result.iloc[0].to_dict(),config)['ml_veto']
+    assert json.loads(result.ml_probabilities.iloc[0])[0]['cache_stale']
 
 
 def test_photometric_evaluation_does_not_spend_the_ml_request_allowance(config,tmp_path,monkeypatch):
@@ -1403,7 +1420,7 @@ def test_atlas_can_use_its_reserved_time_after_enrichment_stops(config,tmp_path,
     monkeypatch.setenv('ATLAS_TOKEN','dummy_for_test')
     monkeypatch.setattr(s,'AtlasClient',Atlas)
     runtime=s.Runtime(config,tmp_path)
-    runtime.started-=config['runtime']['max_runtime_seconds']-150
+    runtime.started-=config['runtime']['max_runtime_seconds']-(config['runtime']['reserve_output_seconds']+30)
     assert s.time.monotonic()>runtime.enrichment_deadline()
     _,status=s.atlas_histories(named_target(),named_target(),runtime,ASOF,submit=True,collect=False)
     assert called==['TNS:example'] and status.state.tolist()==['queued']
